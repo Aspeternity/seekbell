@@ -2,6 +2,7 @@
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -39,7 +40,9 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="seekbell-web-test-") as directory:
         if seeded:
             # Explicit synthetic-only harness; never an application API or seed flag.
+            from seekbell.db.models import RetentionPolicy
             from seekbell.db.runtime import create_database_engine, instance_lock, migrate
+            from seekbell.db.transactions import write_session
             from seekbell.notifiers.credentials import CredentialVault
 
             from tests.history_helpers import seed_history
@@ -59,6 +62,11 @@ if __name__ == "__main__":
                             from tests.diagnostics_helpers import seed_diagnostics
 
                             seed_diagnostics(engine, CredentialVault.open(Path(directory)))
+                    if args.system or args.operations:
+                        # These suites query fixed calendar dates with live actors. Schedule
+                        # the next age-based purge after the disposable test session.
+                        with write_session(engine) as session:
+                            session.get(RetentionPolicy, 1).next_run_at = time.time() + 86400
                 finally:
                     engine.dispose()
         app = create_app(
