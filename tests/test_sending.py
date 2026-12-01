@@ -31,10 +31,15 @@ from tests.test_notifier_smtp import SMTPServer, install
 class Probe:
     def __init__(self, result="success", delay=0):
         self.result, self.delay, self.calls = result, delay, []
+        self.gate: asyncio.Event | None = None
 
     async def send(self, snapshot, payload):
         self.calls.append((copy.deepcopy(snapshot), copy.deepcopy(payload)))
-        await asyncio.sleep(self.delay)
+        gate = self.gate
+        if gate is not None:
+            await gate.wait()
+        elif self.delay:
+            await asyncio.sleep(self.delay)
         if self.result == "exception":
             raise OSError(PRIVATE)
         return SendResult(status=self.result)
@@ -219,30 +224,41 @@ def test_concurrent_duplicate_requests_dispatch_once_and_gate_is_bounded(sending
     cookie = client.cookies.get("seekbell_session")
 
     async def run():
-        probe.delay = 0.15
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
             headers={"X-CSRF-Token": csrf, "Cookie": "seekbell_session=" + cookie},
         ) as concurrent:
+            first_gate = asyncio.Event()
+            probe.gate = first_gate
             first = asyncio.create_task(concurrent.post(base, json=body))
-            while not probe.calls:
-                await asyncio.sleep(0.001)
-            duplicate = await concurrent.post(base, json=body)
-            assert duplicate.status_code == 200
-            assert duplicate.json()["finished_at"] is None
+            try:
+                while not probe.calls:
+                    await asyncio.sleep(0.001)
+                duplicate = await concurrent.post(base, json=body)
+                assert duplicate.status_code == 200
+                assert duplicate.json()["finished_at"] is None
+            finally:
+                first_gate.set()
             assert (await first).status_code == 200
+
+            bounded_gate = asyncio.Event()
+            probe.gate = bounded_gate
             a = asyncio.create_task(
                 concurrent.post(base, json={**body, "request_id": str(uuid4())})
             )
             b = asyncio.create_task(
                 concurrent.post(base, json={**body, "request_id": str(uuid4())})
             )
-            while len(probe.calls) < 3:
-                await asyncio.sleep(0.001)
-            rejected = await concurrent.post(base, json={**body, "request_id": str(uuid4())})
-            assert rejected.status_code == 429
-            await asyncio.gather(a, b)
+            try:
+                while len(probe.calls) < 3:
+                    await asyncio.sleep(0.001)
+                rejected = await concurrent.post(base, json={**body, "request_id": str(uuid4())})
+                assert rejected.status_code == 429
+            finally:
+                bounded_gate.set()
+            responses = await asyncio.gather(a, b)
+            assert [response.status_code for response in responses] == [200, 200]
 
     asyncio.run(asyncio.wait_for(run(), timeout=5))
     assert len(probe.calls) == 3
@@ -250,10 +266,10 @@ def test_concurrent_duplicate_requests_dispatch_once_and_gate_is_bounded(sending
 
 def test_timeout_and_cancellation_leave_durable_unknown_evidence(sending):
     app, client, ids, probe = sending
-    probe.delay = 0.1
     tester = ConfiguredTargetTesting(app.state.engine, {"webhook": probe}, timeout=0.01)
 
     async def run():
+        probe.gate = asyncio.Event()
         key = await tester.run(ids["target"])
         assert tester.get_result(key)["result"] == "unknown"
         key2 = str(uuid4())
