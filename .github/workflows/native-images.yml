@@ -72,7 +72,7 @@ jobs:
         run: |
           uv sync --frozen
           pnpm --dir frontend install --frozen-lockfile
-          timeout --signal=TERM --kill-after=10s 4m pnpm --dir frontend exec playwright install --with-deps chromium
+          scripts/ci_install_browser.sh
           pnpm --dir frontend test:proxy
       - name: Package and verify exact tested image content
         run: |
