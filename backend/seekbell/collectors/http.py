@@ -1,7 +1,8 @@
 """Anonymous fixed-source HTTP reads; response cookies never become credentials."""
 
 import asyncio
-from contextlib import asynccontextmanager
+import ssl
+from contextlib import aclosing, asynccontextmanager
 
 import httpx
 
@@ -66,11 +67,12 @@ async def public_response(client, url, *, headers=None, timeout=None):
         options["timeout"] = timeout
     request = client.build_request("GET", url, **options)
     request.headers.pop("cookie", None)
-    response = await _send(client, request)
     try:
-        yield response
-    finally:
-        await response.aclose()
+        async with aclosing(await _send(client, request)) as response:
+            yield response
+    except ssl.SSLError:
+        # TLS errors can escape HTTPX during send, streaming, or close.
+        raise SourceFailure("transport_error") from None
 
 
 def source_failure(response, now):
