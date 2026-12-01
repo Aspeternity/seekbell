@@ -1,4 +1,5 @@
 import asyncio
+import ssl
 import time
 
 import httpx
@@ -196,6 +197,8 @@ def test_two_runtime_sources_baseline_deduplicate_and_recover_independently(tmp_
     async def feed(request):
         calls.append(str(request.url))
         if request.url.host == "linux.do":
+            if calls.count(LINUXDO_RSS_URL) == 2:
+                raise ssl.SSLError("synthetic TLS failure")
             raw = linuxdo_rss(*linux_ids)
         else:
             raw = rss([{"id": key, "title": "Synthetic VPS"} for key in scenario.items])
@@ -226,6 +229,10 @@ def test_two_runtime_sources_baseline_deduplicate_and_recover_independently(tmp_
     def initialized(website):
         with Session(app.state.engine) as session:
             return session.get(SourceState, website + "-rss").initialized
+
+    def linux_error():
+        with Session(app.state.engine) as session:
+            return session.get(SourceState, "linuxdo-rss").last_error_code
 
     def due(website):
         advance[0] += 3
@@ -264,9 +271,16 @@ def test_two_runtime_sources_baseline_deduplicate_and_recover_independently(tmp_
         assert not scenario.sends
         scenario.items = [9001, 9002]
         linux_ids.append(9002)
-        due("nodeseek")
         due("linuxdo")
+        until(lambda: linux_error() == "transport_error")
+        due("nodeseek")
+        until(lambda: len(scenario.sends) == 1)
+        assert scenario.sends[0]["post"]["website_id"] == "nodeseek"
+        assert app.state.runtime.active and calls.count(LINUXDO_RSS_URL) == 2
+        # Let the scheduled retry run in the same process after Linux DO's 60 s interval.
+        advance[0] += 60
         until(lambda: len(scenario.sends) == 2)
+        assert linux_error() is None
         with Session(app.state.engine) as session:
             assert session.get(Post, ("nodeseek", "9002"))
             assert session.get(Post, ("linuxdo", "9002"))

@@ -1,4 +1,5 @@
 import asyncio
+import ssl
 
 import httpx
 import pytest
@@ -178,6 +179,32 @@ def test_ordinary_429_without_challenge_marker_remains_rate_limited(owner):
                 assert (await service.get("linuxdo", "hot"))["error_code"] == "http_429"
             finally:
                 await service.aclose()
+
+    asyncio.run(run())
+
+
+def test_tls_error_reading_hotlist_closes_stream_and_schedules_retry():
+    class BrokenStream(Chunks):
+        async def __aiter__(self):
+            yield b"<rss>"
+            raise ssl.SSLError("synthetic TLS failure")
+
+    async def run():
+        stream = BrokenStream()
+
+        def handler(request):
+            return httpx.Response(
+                200, headers={"Content-Type": "application/rss+xml"}, stream=stream
+            )
+
+        service = HotlistService(clock=lambda: 2000, transport=httpx.MockTransport(handler))
+        try:
+            result = await service.get("linuxdo", "daily")
+            assert result["error_code"] == "source_unavailable"
+            assert result["next_attempt_at"] > 2000
+            assert stream.closed
+        finally:
+            await service.aclose()
 
     asyncio.run(run())
 
