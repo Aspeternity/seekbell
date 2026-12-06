@@ -1,7 +1,18 @@
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 from seekbell.config import Settings
-from seekbell.db.models import Outbox, Source, Task, TaskVersion
+from seekbell.db.models import (
+    Outbox,
+    Post,
+    SeenPost,
+    Source,
+    SourceRun,
+    Task,
+    TaskEvaluation,
+    TaskVersion,
+)
 from seekbell.db.runtime import create_database_engine, migrate, schema_revision
 from seekbell.db.transactions import write_session
 from seekbell.domain.posts import PostFields
@@ -13,7 +24,7 @@ from seekbell.services.history import post_key
 from seekbell.services.ingestion import Ingestion
 from seekbell.services.post_diagnosis import PostDiagnosis
 from seekbell.sites.categories import category_options, normalize_categories
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.orm import Session
 
 from tests.core_helpers import batch
@@ -55,19 +66,132 @@ def legacy_engine(tmp_path, sites=None, deleted=False):
     return engine, key, old
 
 
+def _legacy_tables(engine):
+    """Snapshot every historical table across 0014 -> head (using 0014 source_states columns)."""
+    cols = (
+        "source_id, initialized, needs_baseline, last_attempt_at, last_success_at, "
+        "last_error_code, failures, next_attempt_at, previous_window, window_count, "
+        "possible_gap, last_gap_at"
+    )
+    from seekbell.db.models import (
+        DeliveredPost,
+        DeliveryAttempt,
+        ManualDelivery,
+        RuleHit,
+        TargetTestAttempt,
+    )
+
+    models = [
+        Post,
+        SeenPost,
+        RuleHit,
+        Outbox,
+        DeliveredPost,
+        DeliveryAttempt,
+        TaskEvaluation,
+        TaskVersion,
+        TargetTestAttempt,
+        ManualDelivery,
+        SourceRun,
+    ]
+    with engine.connect() as connection:
+        snap = {m.__tablename__: connection.execute(select(m)).all() for m in models}
+        snap["source_states"] = connection.execute(text(f"SELECT {cols} FROM source_states")).all()
+        return snap
+
+
 def test_repair_new_version_preserves_history_and_never_replays(tmp_path):
     engine, key, old = legacy_engine(tmp_path)
     try:
-        ingestion = Ingestion(engine)
-        ingestion.ingest("nodeseek-rss", batch(9001, category="trade"), at=10)
-        ingestion.ingest("nodeseek-rss", batch(9001, 9002, category="trade"), at=20)
-        before = tables(engine)
+        # Seed a realistic 0014_task_websites baseline (9001) + evaluated post (9002)
+        # using 0014-compatible columns before running upgrade through 0015 -> head.
+        entries = batch(9001, 9002, category="trade").posts
+        with write_session(engine) as session:
+            for entry, seen_at in zip(entries, (10.0, 20.0), strict=True):
+                session.add(
+                    SeenPost(
+                        website_id="nodeseek",
+                        external_post_id=entry.external_post_id,
+                        first_seen_at=seen_at,
+                    )
+                )
+            session.flush()
+            for entry, seen_at, is_baseline in zip(
+                entries, (10.0, 20.0), (True, False), strict=True
+            ):
+                session.add(
+                    Post(
+                        website_id="nodeseek",
+                        external_post_id=entry.external_post_id,
+                        title=entry.title,
+                        summary=entry.summary,
+                        author=entry.author,
+                        author_display_name=entry.author_display_name,
+                        category=entry.category,
+                        url=entry.url,
+                        published_at=(
+                            entry.published_at.timestamp() if entry.published_at else None
+                        ),
+                        first_seen_at=seen_at,
+                        baseline=is_baseline,
+                    )
+                )
+            ev_res = evaluate(
+                Rule.model_validate(old),
+                PostFields(
+                    title=entries[1].title,
+                    summary=entries[1].summary,
+                    author=entries[1].author,
+                    category=entries[1].category,
+                ),
+            )
+            session.add(
+                TaskEvaluation(
+                    task_id=key,
+                    task_version=1,
+                    website_id="nodeseek",
+                    external_post_id=entries[1].external_post_id,
+                    status=ev_res.status,
+                    result=ev_res.model_dump(mode="json"),
+                    evaluated_at=20.0,
+                )
+            )
+            session.add(
+                SourceRun(
+                    source_id="nodeseek-rss",
+                    at=10.0,
+                    status="baseline",
+                    raw_count=1,
+                    new_posts=1,
+                    hit_count=0,
+                )
+            )
+            session.add(
+                SourceRun(
+                    source_id="nodeseek-rss",
+                    at=20.0,
+                    status="success",
+                    raw_count=2,
+                    new_posts=1,
+                    hit_count=0,
+                )
+            )
+            session.execute(
+                text(
+                    "UPDATE source_states SET initialized=1, needs_baseline=0, "
+                    "last_attempt_at=20.0, last_success_at=20.0, previous_window=:win, "
+                    "window_count=2 WHERE source_id='nodeseek-rss'"
+                ),
+                {"win": json.dumps(["9001", "9002"])},
+            )
+        before = _legacy_tables(engine)
         migrate(engine)
-        assert schema_revision(engine) == "0024_collection_engines"
-        after = tables(engine)
+        assert schema_revision(engine) == "0025_runtime_state_cycles"
+        after = _legacy_tables(engine)
         assert {k: v for k, v in after.items() if k != "task_versions"} == {
             k: v for k, v in before.items() if k != "task_versions"
         }
+        ingestion = Ingestion(engine)
         with Session(engine) as session:
             assert session.get(Task, key).current_version == 2
             original = session.get(TaskVersion, (key, 1))

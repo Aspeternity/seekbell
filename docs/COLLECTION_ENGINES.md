@@ -73,7 +73,7 @@ networks:
 
 - 仅支持 `http://` 或 `https://` 基础地址（如 `http://cloakbrowser:9222`），禁止在地址中附带用户名/密码、查询参数或锚点。
 - SeekBell 通过 `GET /json/version`（启用 GeoIP 时附加 `?geoip=true`）获取 CDP WebSocket 地址，并校验其与已配置的 CDP 服务同主机，拒绝跨主机重定向。
-- 每次采集任务使用独立的临时 `BrowserContext` 与 `Page`，任务结束、超时或取消时保证先取消/回收子任务并只清理自己创建的资源，绝不关闭其他客户端使用的共享浏览器或外部 Context。
+- 每次采集任务使用独立的临时 `BrowserContext`（`no_viewport=True`，不覆盖外置浏览器窗口/地区设置）与 `Page`，在 `domcontentloaded` 之后对正常同源 `<meta refresh>`、JS 跳转与异步 DOM 进行有界等待（遇到明确的 403/503/429 或人机验证挑战页立即归类中止），任务结束、超时或取消时保证先取消/回收子任务并只清理自己创建的资源，绝不关闭其他客户端使用的共享浏览器或外部 Context。
 - **浏览器侧请求边界与体积限制**：
   - SeekBell 在 `BrowserContext` 级别拦截请求，仅允许目标站主域及 Cloudflare 验证域的必要资源类型（`document` / `stylesheet` / `script` / `xhr` / `fetch`），拒绝私网/回环/CGNAT/云元数据/单标签内部主机名与混淆数字 IP。
   - 在完成主采集页创建并确立所有权后绑定弹窗监控，仅自动关闭非主页面的额外弹窗/新标签页（popup）。
@@ -117,8 +117,12 @@ networks:
   - 若网站的新帖引擎被禁用，但社区热榜配置为独立且可用的引擎，热榜仍可正常刷新（不受新帖优先策略阻塞）；
   - 重新启用引擎后，符合调度条件的采集与热榜刷新会自动恢复。
 
-## 6. 升级与回退说明
+## 6. 连接测试、运行状态重置与升级回退说明
 
-- 本功能引入数据库迁移 **`0024_collection_engines`**（新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 三张表，并为 `source_probes`、`hotlist_snapshots` 增加诊断字段）。
+- **新帖与热榜连接测试**：网站配置抽屉内分别提供官方 RSS 连接测试与社区热榜连接测试（支持 `跟随新帖采集引擎` 解析），复用正式抓取与解析链路，展示已保存引擎、未保存草稿提醒、外置服务连通状态、HTTP 状态码、分阶段耗时、数据格式与有效条目数，不影响正式采集、历史记录、去重账本或热榜缓存。
+- **切换引擎与手工重置运行状态**：切换新帖/热榜实际采集引擎或通过运行中心各站独立的 **「重置运行状态」** 操作后，SeekBell 会开启新运行周期（清零当前失败次数、清除本地引擎故障退避、将旧活动故障归档为 `已归档` 且不伪造恢复告警，同时继续遵守有效的站点冷却、429 限流与 `Retry-After`）。
+- **数据库迁移与回退**：
+  - `0024_collection_engines`：新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 及探测/热榜引擎诊断字段。
+  - `0025_runtime_state_cycles`：新增 `hotlist_runtime_states`、`hotlist_probes`，为 `source_states` / `source_run_metrics` / `source_probes` 增加运行代次字段，为 `website_request_states` 拆分结构化退避/冷却/限流列，并扩展 `system_events` 支持 `closed` 故障归档。
 - 升级前务必先通过系统设置或命令行创建完整备份。
-- 如需回退到 schema `0023`（v0.9.3）或更早镜像，**不能**直接用旧镜像挂载已升级到 `0024` 的数据库卷，必须恢复对应的旧版本备份后再启动旧镜像。
+- 如需回退到 schema `0024`（`v0.10.0-rc.1`）或更早镜像，**不能**直接用旧镜像挂载已升级到 `0025` 的数据库卷，必须恢复对应的旧版本备份后再启动旧镜像。

@@ -181,6 +181,8 @@ export function engineErrorText(code: string | null | undefined): string {
       return '外置采集引擎返回了异常响应，请检查外置服务日志与版本。'
     case 'invalid_json':
       return '返回内容不是合法 JSON 数据，可能被拦截或接口格式变化。'
+    case 'invalid_snapshot':
+      return '热榜数据结构无效或缺少必需字段。'
     case 'task_cancelled':
       return '本次采集任务已取消。'
     case 'access_challenge':
@@ -195,6 +197,23 @@ export function engineErrorText(code: string | null | undefined): string {
       return '响应内容类型与预期不符，可能返回了网页而非数据接口。'
     default:
       return code ? `诊断代码：${code}` : '发生未知采集错误。'
+  }
+}
+
+export function externalServiceStatusLabel(status: string | null | undefined): string {
+  switch (status) {
+    case 'builtin':
+      return '内置引擎'
+    case 'connected':
+      return '外置服务已连接'
+    case 'unreachable':
+      return '外置服务不可达'
+    case 'busy':
+      return '外置服务繁忙'
+    case 'unavailable':
+      return '引擎不可用'
+    default:
+      return ''
   }
 }
 

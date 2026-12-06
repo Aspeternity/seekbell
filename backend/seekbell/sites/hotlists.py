@@ -5,6 +5,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from seekbell.collectors.base import strip_utf8_bom
 from seekbell.collectors.rss import parse_rss
 from seekbell.sites.labels import category_label
 from seekbell.sites.linuxdo import LinuxDoAdapter
@@ -24,6 +25,10 @@ def number(value):
 
 
 def parse_nodeseek_snapshot(raw, now):
+    if isinstance(raw, (bytes, bytearray)):
+        raw = strip_utf8_bom(bytes(raw))
+    elif isinstance(raw, str):
+        raw = raw.lstrip("\ufeff")
     data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get("posts"), list):
         raise ValueError("invalid_snapshot")

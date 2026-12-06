@@ -6,7 +6,7 @@ import time
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from seekbell.collectors.base import ENGINE_LABELS
+from seekbell.collectors.base import ENGINE_LABELS, classify_external_service_status
 from seekbell.collectors.manager import snapshot_engine
 from seekbell.db.models import (
     Source,
@@ -25,6 +25,8 @@ from seekbell.services.request_budget import (
     REQUEST_GAP,
     request_state,
 )
+from seekbell.services.runtime_state import is_source_cycle_current
+from seekbell.sites.labels import website_label
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
 TEST_COOLDOWN_SECONDS = 2
@@ -36,10 +38,30 @@ class ProbeConflict(Exception):
         super().__init__(message)
 
 
-def probe_view(probe):
+def probe_view(
+    probe,
+    *,
+    source=None,
+    state=None,
+    configured_engine_id=None,
+    engine_available=True,
+):
     if probe is None:
         return None
     engine_id = probe.engine_id or "httpx"
+    cfg_engine_id = configured_engine_id or engine_id
+    current_gen = int(state.state_generation or 1) if state is not None else 1
+    probe_gen = probe.state_generation
+    is_current_cycle = (
+        (probe_gen is None or probe_gen == current_gen)
+        and (
+            state is None
+            or state.state_reset_at is None
+            or probe.started_at >= state.state_reset_at
+        )
+        and engine_id == cfg_engine_id
+    )
+    website_id = source.website_id if source is not None else None
     return {
         "started_at": probe.started_at,
         "finished_at": probe.finished_at,
@@ -49,10 +71,25 @@ def probe_view(probe):
         "item_count": probe.item_count,
         "engine_id": engine_id,
         "engine_label": ENGINE_LABELS.get(engine_id, engine_id),
+        "configured_engine_id": cfg_engine_id,
+        "configured_engine_label": ENGINE_LABELS.get(cfg_engine_id, cfg_engine_id),
+        "external_service_status": classify_external_service_status(
+            engine_id,
+            status=probe.status,
+            code=probe.code,
+            http_status=probe.http_status,
+            available=engine_available if engine_id == cfg_engine_id else True,
+        ),
+        "data_format": "rss",
+        "source_url": source.url if source is not None else None,
+        "source_label": (website_label(website_id) + " 官方 RSS") if website_id else "官方 RSS",
         "duration_ms": probe.duration_ms,
         "connect_ms": probe.connect_ms,
         "page_ms": probe.page_ms,
         "http_status": probe.http_status,
+        "state_generation": probe_gen,
+        "current_generation": current_gen,
+        "is_current_cycle": is_current_cycle,
     }
 
 
@@ -74,11 +111,20 @@ def get_probe(engine, website_id):
         if source is None or session.get(WebsiteInstallation, website_id) is None:
             raise ProbeConflict("请先添加内置网站。")
         probe = session.get(SourceProbe, source.id)
-        result = probe_view(probe)
+        if probe is None:
+            return None
+        state = session.get(SourceState, source.id)
+        rss_engine_id, _ = website_engine_settings(session, website_id)
+        snap = snapshot_engine(session, rss_engine_id)
+        result = probe_view(
+            probe,
+            source=source,
+            state=state,
+            configured_engine_id=rss_engine_id,
+            engine_available=snap.available,
+        )
         if result:
-            result["next_attempt_at"] = next_test_at(
-                session, source, session.get(SourceState, source.id), probe, time.time()
-            )
+            result["next_attempt_at"] = next_test_at(session, source, state, probe, time.time())
         return result
 
 
@@ -155,23 +201,102 @@ def reserve(engine, source_id, at):
         if probe is None:
             probe = SourceProbe(source_id=source_id)
             session.add(probe)
+        current_gen = int(state.state_generation or 1)
         cooldown = REQUEST_GAP if source.website_id == "linuxdo" else TEST_COOLDOWN_SECONDS
         probe.started_at, probe.finished_at = at, None
         probe.next_attempt_at = at + cooldown
         probe.status, probe.code, probe.item_count = "unknown", "check_not_completed", None
         probe.engine_id = engine_snap.engine_id
         probe.duration_ms = probe.connect_ms = probe.page_ms = probe.http_status = None
-        return source.website_id, source.url, engine_snap
+        probe.state_generation = current_gen
+        return source.website_id, source.url, engine_snap, current_gen
 
 
-def finish(engine, source_id, at, *, count=None, error=None, metrics=None):
+def finish(
+    engine,
+    source_id,
+    at,
+    *,
+    count=None,
+    error=None,
+    metrics=None,
+    expected_generation=None,
+    expected_engine_id=None,
+):
     with write_session(engine) as session:
         source = session.get(Source, source_id)
+        state = session.get(SourceState, source_id)
         probe = session.get(SourceProbe, source_id)
+        rss_engine_id, _ = website_engine_settings(session, source.website_id)
+        snap = snapshot_engine(session, rss_engine_id)
+        installed_now = session.get(WebsiteInstallation, source.website_id) is not None
+        stale = (
+            not installed_now
+            or probe is None
+            or (
+                expected_generation is not None
+                and int(state.state_generation or 1) != expected_generation
+            )
+            or (expected_engine_id is not None and rss_engine_id != expected_engine_id)
+        )
+        if stale:
+            # Do not overwrite a newer cycle's probe or schedule; return truthful transient summary.
+            used_engine = (
+                (error.engine if error and error.engine else None)
+                or (metrics.get("engine_id") if metrics else None)
+                or expected_engine_id
+                or "httpx"
+            )
+            http_status = (
+                error.http_status
+                if error is not None
+                else (metrics.get("http_status") if metrics else None)
+            )
+            status_str = "failure" if error else "success"
+            code_str = error.code if error else None
+            return {
+                "started_at": at,
+                "finished_at": at,
+                "next_attempt_at": at,
+                "status": status_str,
+                "code": code_str,
+                "item_count": None if error else count,
+                "engine_id": used_engine,
+                "engine_label": ENGINE_LABELS.get(used_engine, used_engine),
+                "configured_engine_id": rss_engine_id,
+                "configured_engine_label": ENGINE_LABELS.get(rss_engine_id, rss_engine_id),
+                "external_service_status": classify_external_service_status(
+                    used_engine, status=status_str, code=code_str, http_status=http_status
+                ),
+                "data_format": "rss",
+                "source_url": source.url,
+                "source_label": website_label(source.website_id) + " 官方 RSS",
+                "duration_ms": (
+                    error.duration_ms
+                    if error is not None
+                    else (metrics.get("duration_ms") if metrics else None)
+                ),
+                "connect_ms": (
+                    error.connect_ms
+                    if error is not None
+                    else (metrics.get("connect_ms") if metrics else None)
+                ),
+                "page_ms": (
+                    error.page_ms
+                    if error is not None
+                    else (metrics.get("page_ms") if metrics else None)
+                ),
+                "http_status": http_status,
+                "state_generation": expected_generation,
+                "current_generation": int(state.state_generation or 1),
+                "is_current_cycle": False,
+            }
         linuxdo = source.website_id == "linuxdo"
         cooldown = MANUAL_RETRY_GAP if linuxdo else TEST_COOLDOWN_SECONDS
         probe.finished_at = at
         probe.next_attempt_at = max(probe.next_attempt_at, at + cooldown)
+        if expected_generation is not None:
+            probe.state_generation = expected_generation
         if metrics:
             probe.engine_id = metrics.get("engine_id") or probe.engine_id or "httpx"
             probe.duration_ms = metrics.get("duration_ms")
@@ -205,21 +330,78 @@ def finish(engine, source_id, at, *, count=None, error=None, metrics=None):
                 )
         else:
             probe.status, probe.code, probe.item_count = "success", None, count
-            state = session.get(SourceState, source_id)
             if linuxdo and state.failures:
                 # Schedule a real collection; leave failure/baseline/history
                 # evidence untouched until that collection actually succeeds.
                 state.next_attempt_at = min(state.next_attempt_at, at + REQUEST_GAP)
-        return probe_view(probe)
+        return probe_view(
+            probe,
+            source=source,
+            state=state,
+            configured_engine_id=rss_engine_id,
+            engine_available=snap.available,
+        )
 
 
-def finish_deferred(engine, source_id, at, error, *, engine_id=None, duration_ms=None):
+def finish_deferred(
+    engine,
+    source_id,
+    at,
+    error,
+    *,
+    engine_id=None,
+    duration_ms=None,
+    expected_generation=None,
+    expected_engine_id=None,
+):
     with write_session(engine) as session:
         source = session.get(Source, source_id)
+        state = session.get(SourceState, source_id)
         probe = session.get(SourceProbe, source_id)
+        rss_engine_id, _ = website_engine_settings(session, source.website_id)
+        snap = snapshot_engine(session, rss_engine_id)
+        installed_now = session.get(WebsiteInstallation, source.website_id) is not None
+        stale = (
+            not installed_now
+            or probe is None
+            or (
+                expected_generation is not None
+                and int(state.state_generation or 1) != expected_generation
+            )
+            or (expected_engine_id is not None and rss_engine_id != expected_engine_id)
+        )
+        if stale:
+            used_engine = engine_id or expected_engine_id or "httpx"
+            return {
+                "started_at": at,
+                "finished_at": at,
+                "next_attempt_at": error.next_attempt_at,
+                "status": "deferred",
+                "code": error.code,
+                "item_count": None,
+                "engine_id": used_engine,
+                "engine_label": ENGINE_LABELS.get(used_engine, used_engine),
+                "configured_engine_id": rss_engine_id,
+                "configured_engine_label": ENGINE_LABELS.get(rss_engine_id, rss_engine_id),
+                "external_service_status": classify_external_service_status(
+                    used_engine, status="deferred", code=error.code
+                ),
+                "data_format": "rss",
+                "source_url": source.url,
+                "source_label": website_label(source.website_id) + " 官方 RSS",
+                "duration_ms": duration_ms,
+                "connect_ms": None,
+                "page_ms": None,
+                "http_status": None,
+                "state_generation": expected_generation,
+                "current_generation": int(state.state_generation or 1),
+                "is_current_cycle": False,
+            }
         probe.finished_at = at
         probe.next_attempt_at = error.next_attempt_at
         probe.status, probe.code, probe.item_count = "deferred", error.code, None
+        if expected_generation is not None:
+            probe.state_generation = expected_generation
         if engine_id is not None:
             probe.engine_id = engine_id
         if duration_ms is not None:
@@ -227,32 +409,57 @@ def finish_deferred(engine, source_id, at, error, *, engine_id=None, duration_ms
         if source.website_id == "linuxdo":
             probe.next_attempt_at = max(
                 probe.next_attempt_at,
-                next_test_at(session, source, session.get(SourceState, source_id), probe, at),
+                next_test_at(session, source, state, probe, at),
             )
-        return probe_view(probe)
+        return probe_view(
+            probe,
+            source=source,
+            state=state,
+            configured_engine_id=rss_engine_id,
+            engine_available=snap.available,
+        )
 
 
 async def check(runner):
     if runner._lock.locked():
         raise ProbeConflict("来源正在采集或测试，请稍后重试。")
     async with runner._lock:
-        website_id, url, engine_snap = await database_call(
+        website_id, url, engine_snap, expected_gen = await database_call(
             reserve, runner.engine, runner.source_id, runner.clock()
         )
+
+        def _still_current() -> bool:
+            return is_source_cycle_current(
+                runner.engine,
+                runner.source_id,
+                expected_generation=expected_gen,
+                expected_engine_id=engine_snap.engine_id,
+                require_installed=True,
+            )
+
         try:
             adapter = BUILTIN_ADAPTERS.get(website_id)
             if adapter is None or url != adapter.rss_url:
                 raise SourceFailure("unsupported_source", engine=engine_snap.engine_id)
             batch, metrics = (
                 await runner.fetch_batch_with_metrics(
-                    adapter, manual=True, engine_snapshot=engine_snap
+                    adapter, manual=True, engine_snapshot=engine_snap, is_current=_still_current
                 )
                 if website_id == "linuxdo"
-                else await runner.fetch_batch_with_metrics(adapter, engine_snapshot=engine_snap)
+                else await runner.fetch_batch_with_metrics(
+                    adapter, engine_snapshot=engine_snap, is_current=_still_current
+                )
             )
         except SourceDeferred as error:
             return await database_call(
-                finish_deferred, runner.engine, runner.source_id, runner.clock(), error
+                finish_deferred,
+                runner.engine,
+                runner.source_id,
+                runner.clock(),
+                error,
+                engine_id=engine_snap.engine_id,
+                expected_generation=expected_gen,
+                expected_engine_id=engine_snap.engine_id,
             )
         except SourceFailure as error:
             if error.code == "browser_busy":
@@ -265,9 +472,17 @@ async def check(runner):
                     SourceDeferred(now + 5, "browser_busy"),
                     engine_id=error.engine or engine_snap.engine_id,
                     duration_ms=error.duration_ms,
+                    expected_generation=expected_gen,
+                    expected_engine_id=engine_snap.engine_id,
                 )
             return await database_call(
-                finish, runner.engine, runner.source_id, runner.clock(), error=error
+                finish,
+                runner.engine,
+                runner.source_id,
+                runner.clock(),
+                error=error,
+                expected_generation=expected_gen,
+                expected_engine_id=engine_snap.engine_id,
             )
         return await database_call(
             finish,
@@ -276,4 +491,6 @@ async def check(runner):
             runner.clock(),
             count=len(batch.posts),
             metrics=metrics,
+            expected_generation=expected_gen,
+            expected_engine_id=engine_snap.engine_id,
         )

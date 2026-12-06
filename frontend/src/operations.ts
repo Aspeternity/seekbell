@@ -46,6 +46,16 @@ export interface SourceRunSummary {
   item_count: number | null
   at: number
 }
+export interface SourceWaitDetail {
+  reason: string | null
+  label: string | null
+  code: string | null
+  until: number | null
+  site_limit_until: number | null
+  site_limit_reason: string | null
+  site_limit_label: string | null
+  site_limit_code: string | null
+}
 export interface SourceRow {
   website_id: string
   source_id: string
@@ -54,6 +64,12 @@ export interface SourceRow {
   engine_id?: string
   engine_label?: string
   engine_status?: string
+  state_generation?: number
+  state_reset_at?: number | null
+  state_reset_reason?: string | null
+  failures?: number
+  pending_verify?: boolean
+  wait?: SourceWaitDetail | null
   schedule: StatusNode
   fetch: StatusNode
   parse: StatusNode
@@ -62,6 +78,7 @@ export interface SourceRow {
   next_attempt_at: number | null
   gap_at: number | null
   last_run?: SourceRunSummary | null
+  previous_run?: SourceRunSummary | null
 }
 export interface TargetRow {
   id: string
@@ -85,6 +102,8 @@ export interface HotlistListStatus extends StatusNode {
   last_engine_label?: string | null
   snapshot_engine_id?: string | null
   snapshot_engine_label?: string | null
+  failures?: number
+  pending_verify?: boolean
   http_status?: number | null
   duration_ms?: number | null
   connect_ms?: number | null
@@ -100,6 +119,10 @@ export interface HotlistSite {
   effective_engine_id?: string
   engine_label?: string
   engine_status?: string
+  state_generation?: number
+  state_reset_at?: number | null
+  state_reset_reason?: string | null
+  wait?: SourceWaitDetail | null
   lists: HotlistListStatus[]
 }
 export interface ServiceRow {
@@ -125,7 +148,9 @@ export interface ProblemRow {
   label: string
   code: string | null
   summary: string
-  status: 'ongoing' | 'recovered' | 'paused'
+  status: 'ongoing' | 'recovered' | 'archived' | 'paused'
+  close_reason?: string | null
+  close_reason_label?: string | null
   started_at: number
   ended_at: number | null
   alerts: Record<string, number>
@@ -140,7 +165,9 @@ export interface ProblemDetail {
   id: string
   kind: 'source' | 'delivery' | 'runtime'
   label: string
-  status: 'ongoing' | 'recovered' | 'paused'
+  status: 'ongoing' | 'recovered' | 'archived' | 'paused'
+  close_reason?: string | null
+  close_reason_label?: string | null
   handling: Handling | null
   hint: string | null
   next_attempt_at: number | null
@@ -165,7 +192,7 @@ export interface ProblemDetail {
     code?: string | null
   }[]
   alerts: {
-    phase: 'fault' | 'reminder' | 'recovery'
+    phase: 'fault' | 'reminder' | 'recovery' | 'closed'
     target_name: string
     kind: string | null
     result: string

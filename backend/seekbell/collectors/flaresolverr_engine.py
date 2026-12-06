@@ -119,6 +119,9 @@ class FlareSolverrEngine(CollectionEngine):
         fetch_timeout = float(validated["fetch_timeout"])
         connect_timeout = min(10.0, fetch_timeout)
         max_timeout_ms = max(1000, int(max(1.0, fetch_timeout - 1.0) * 1000))
+        # Give FlareSolverr a modest read cushion beyond maxTimeout to serialize its JSON envelope,
+        # while staying strictly inside total_timeout() = fetch_timeout + cleanup_grace + slack.
+        read_timeout = fetch_timeout + 2.0
         envelope_limit = request.max_bytes * 2 + ENVELOPE_OVERHEAD_BYTES
 
         payload = {
@@ -131,7 +134,7 @@ class FlareSolverrEngine(CollectionEngine):
                 "POST",
                 f"{base_url}/v1",
                 json=payload,
-                timeout=httpx.Timeout(fetch_timeout, connect=connect_timeout),
+                timeout=httpx.Timeout(read_timeout, connect=connect_timeout),
                 headers={"Accept": "application/json", "Accept-Encoding": "identity"},
             ) as response:
                 raw = await _read_bounded(response, envelope_limit)
@@ -188,15 +191,20 @@ class FlareSolverrEngine(CollectionEngine):
         status_text = data.get("status")
         message = str(data.get("message") or "")
         if api_status != 200 or status_text != "ok":
-            code = (
-                "page_load_timeout"
-                if "timeout" in message.lower() or "timed out" in message.lower()
-                else "engine_response_error"
-            )
+            lowered = message.lower()
+            if "challenge" in lowered or "captcha" in lowered:
+                code = "access_challenge"
+                reported_status = None
+            elif "timeout" in lowered or "timed out" in lowered:
+                code = "page_load_timeout"
+                reported_status = None
+            else:
+                code = "engine_response_error"
+                reported_status = api_status if api_status != 200 else None
             raise SourceFailure(
                 code,
                 engine=self.id,
-                http_status=api_status if api_status != 200 else None,
+                http_status=reported_status,
                 duration_ms=total_ms,
             )
 
@@ -236,6 +244,20 @@ class FlareSolverrEngine(CollectionEngine):
                 page_ms=page_ms,
             )
         if sol_status != 200:
+            raw_err = solution.get("response")
+            if (
+                sol_status in (403, 503)
+                and isinstance(raw_err, str)
+                and looks_like_challenge_html(raw_err.encode("utf-8", errors="ignore"))
+            ):
+                raise SourceFailure(
+                    "access_challenge",
+                    retry_after=retry_after,
+                    engine=self.id,
+                    http_status=sol_status,
+                    duration_ms=total_ms,
+                    page_ms=page_ms,
+                )
             raise SourceFailure(
                 f"http_{sol_status}",
                 retry_after=retry_after,

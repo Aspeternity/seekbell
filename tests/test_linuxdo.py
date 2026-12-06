@@ -12,7 +12,6 @@ from seekbell.db.models import (
     Post,
     SeenPost,
     Source,
-    SourceState,
     Website,
 )
 from seekbell.db.runtime import create_database_engine, migrate, schema_revision
@@ -62,7 +61,11 @@ def test_linuxdo_upgrade_preserves_old_data_and_never_installs_or_enables(tmp_pa
             assert not session.get(Website, "linuxdo").enabled
             source = session.get(Source, "linuxdo-rss")
             assert source.url == LinuxDoAdapter.rss_url and source.interval_seconds == 60
-            assert not source.enabled and not session.get(SourceState, source.id).initialized
+            assert not source.enabled
+            assert not session.scalar(
+                text("SELECT initialized FROM source_states WHERE source_id = :id"),
+                {"id": source.id},
+            )
     finally:
         engine.dispose()
 

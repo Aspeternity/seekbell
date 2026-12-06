@@ -23,6 +23,7 @@ from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import website_engine_settings
 from seekbell.services.ingestion import Ingestion, IngestReport
 from seekbell.services.request_budget import MAX_RETRY_AFTER
+from seekbell.services.runtime_state import is_source_cycle_current
 from seekbell.services.source_probe import next_source_attempt
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
@@ -64,6 +65,9 @@ class SourceRunner:
         # Told after a round stored new content (the cleanup's content limit listens).
         self.on_new_content = on_new_content
 
+    def clear_busy(self) -> None:
+        self._busy_until = 0.0
+
     def _snapshot(self) -> dict:
         with Session(self.engine) as session:
             source = session.get(Source, self.source_id)
@@ -90,6 +94,7 @@ class SourceRunner:
                 ),
                 "interval_seconds": source.interval_seconds,
                 "engine": engine_snap,
+                "state_generation": int(state.state_generation or 1),
             }
 
     def _effective_timeout(self, engine_snap: EngineSnapshot | None) -> float:
@@ -109,7 +114,12 @@ class SourceRunner:
         return batch
 
     async def fetch_batch_with_metrics(
-        self, adapter, *, manual=False, engine_snapshot: EngineSnapshot | None = None
+        self,
+        adapter,
+        *,
+        manual=False,
+        engine_snapshot: EngineSnapshot | None = None,
+        is_current=None,
     ):
         engine_id = engine_snapshot.engine_id if engine_snapshot is not None else ENGINE_HTTPX
         engine_config = engine_snapshot.config if engine_snapshot is not None else None
@@ -124,6 +134,7 @@ class SourceRunner:
                     engine_config=engine_config,
                     engine_snapshot=engine_snapshot,
                     timeout=timeout,
+                    is_current=is_current,
                 )
             except TimeoutError:
                 # RequestBudget.request(..., timeout=timeout) already recorded the failure once
@@ -171,6 +182,9 @@ class SourceRunner:
                 code,
                 engine_id=engine_snap.engine_id,
                 at=self.clock(),
+                expected_generation=snapshot["state_generation"],
+                expected_engine_id=engine_snap.engine_id,
+                require_installed=self.managed,
             )
             return PollOutcome("engine_blocked", code)
         if self.clock() < self._busy_until:
@@ -184,6 +198,7 @@ class SourceRunner:
             if not snapshot["enabled"]:
                 return PollOutcome("paused")
             engine_snap = snapshot["engine"]
+            expected_gen = snapshot["state_generation"]
             if not engine_snap.available:
                 code = engine_snap.blocked_code or "engine_unavailable"
                 await database_call(
@@ -192,25 +207,39 @@ class SourceRunner:
                     code,
                     engine_id=engine_snap.engine_id,
                     at=self.clock(),
+                    expected_generation=expected_gen,
+                    expected_engine_id=engine_snap.engine_id,
+                    require_installed=self.managed,
                 )
                 return PollOutcome("engine_blocked", code)
             if self.clock() < snapshot["next_attempt_at"]:
                 return PollOutcome("backoff")
+
+            def _still_current() -> bool:
+                return is_source_cycle_current(
+                    self.engine,
+                    self.source_id,
+                    expected_generation=expected_gen,
+                    expected_engine_id=engine_snap.engine_id,
+                    require_installed=self.managed,
+                )
+
             try:
                 adapter = BUILTIN_ADAPTERS.get(snapshot["website_id"])
                 if adapter is None or snapshot["url"] != adapter.rss_url:
                     raise SourceFailure("unsupported_source", engine=engine_snap.engine_id)
                 batch, metrics = await self.fetch_batch_with_metrics(
-                    adapter, engine_snapshot=engine_snap
+                    adapter, engine_snapshot=engine_snap, is_current=_still_current
                 )
             except SourceDeferred as exc:
                 return PollOutcome("backoff", exc.code)
             except SourceFailure as exc:
                 if exc.code == "browser_busy":
                     # Resource contention defers cleanly without failure count or alerts.
-                    self._busy_until = self.clock() + 3.0
+                    if await database_call(_still_current):
+                        self._busy_until = self.clock() + 3.0
                     return PollOutcome("backoff", "browser_busy")
-                await database_call(
+                recorded = await database_call(
                     self.ingestion.record_failure,
                     self.source_id,
                     exc.code,
@@ -228,7 +257,12 @@ class SourceRunner:
                         "page_ms": exc.page_ms,
                         "http_status": exc.http_status,
                     },
+                    expected_generation=expected_gen,
+                    expected_engine_id=engine_snap.engine_id,
+                    require_installed=self.managed,
                 )
+                if recorded is None:
+                    return PollOutcome("stale_discarded", exc.code)
                 return PollOutcome("failure", exc.code)
             report = await database_call(
                 self.ingestion.ingest,
@@ -236,7 +270,12 @@ class SourceRunner:
                 batch,
                 at=self.clock(),
                 metrics=metrics,
+                expected_generation=expected_gen,
+                expected_engine_id=engine_snap.engine_id,
+                require_installed=self.managed,
             )
+            if report.status == "stale_discarded":
+                return PollOutcome("stale_discarded")
             if report.new_posts and self.on_new_content is not None:
                 self.on_new_content()
             return PollOutcome(report.status, report=report)

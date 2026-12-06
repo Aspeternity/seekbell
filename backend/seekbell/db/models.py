@@ -106,6 +106,9 @@ class SourceState(Base):
     window_count: Mapped[int] = mapped_column(Integer, default=0)
     possible_gap: Mapped[bool] = mapped_column(Boolean, default=False)
     last_gap_at: Mapped[float | None] = mapped_column(Float)
+    state_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    state_reset_at: Mapped[float | None] = mapped_column(Float)
+    state_reset_reason: Mapped[str | None] = mapped_column(String(32))
 
 
 class SourceRun(Base):
@@ -137,6 +140,7 @@ class SourceRunMetric(Base):
     connect_ms: Mapped[int | None] = mapped_column(Integer)
     page_ms: Mapped[int | None] = mapped_column(Integer)
     http_status: Mapped[int | None] = mapped_column(Integer)
+    state_generation: Mapped[int | None] = mapped_column(Integer)
 
 
 class SourceProbe(Base):
@@ -155,6 +159,41 @@ class SourceProbe(Base):
     connect_ms: Mapped[int | None] = mapped_column(Integer)
     page_ms: Mapped[int | None] = mapped_column(Integer)
     http_status: Mapped[int | None] = mapped_column(Integer)
+    state_generation: Mapped[int | None] = mapped_column(Integer)
+
+
+class HotlistRuntimeState(Base):
+    """Persisted per-website hotlist runtime cycle generation."""
+
+    __tablename__ = "hotlist_runtime_states"
+    website_id: Mapped[str] = mapped_column(ForeignKey("websites.id"), primary_key=True)
+    state_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    state_reset_at: Mapped[float | None] = mapped_column(Float)
+    state_reset_reason: Mapped[str | None] = mapped_column(String(32))
+
+
+class HotlistProbe(Base):
+    """Last explicit hotlist connection test per website & period; separate from formal cache."""
+
+    __tablename__ = "hotlist_probes"
+    website_id: Mapped[str] = mapped_column(ForeignKey("websites.id"), primary_key=True)
+    period: Mapped[str] = mapped_column(String(32), primary_key=True)
+    started_at: Mapped[float] = mapped_column(Float)
+    finished_at: Mapped[float | None] = mapped_column(Float)
+    next_attempt_at: Mapped[float] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(32))
+    code: Mapped[str | None] = mapped_column(String(80))
+    item_count: Mapped[int | None] = mapped_column(Integer)
+    engine_id: Mapped[str] = mapped_column(String(32), default="httpx", server_default="httpx")
+    configured_engine_id: Mapped[str] = mapped_column(
+        String(32), default="httpx", server_default="httpx"
+    )
+    data_format: Mapped[str] = mapped_column(String(16), default="json", server_default="json")
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    connect_ms: Mapped[int | None] = mapped_column(Integer)
+    page_ms: Mapped[int | None] = mapped_column(Integer)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    state_generation: Mapped[int | None] = mapped_column(Integer)
 
 
 class NotificationTarget(Base):
@@ -509,7 +548,7 @@ class SystemState(Base):
 class SystemEvent(Base):
     __tablename__ = "system_events"
     __table_args__ = (
-        # One fault and one recovery per generation; reminders repeat while the fault lasts.
+        # One fault and one terminal event (recovery or closed) per generation; reminders repeat.
         Index(
             "uq_system_transition",
             "component",
@@ -518,7 +557,16 @@ class SystemEvent(Base):
             unique=True,
             sqlite_where=text("phase != 'reminder'"),
         ),
-        CheckConstraint("phase IN ('fault','recovery','reminder')", name="ck_system_phase"),
+        Index(
+            "uq_system_terminal",
+            "component",
+            "generation",
+            unique=True,
+            sqlite_where=text("phase IN ('recovery','closed')"),
+        ),
+        CheckConstraint(
+            "phase IN ('fault','recovery','reminder','closed')", name="ck_system_phase"
+        ),
         Index("ix_system_events_at", "at", "id"),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -572,6 +620,16 @@ class WebsiteRequestState(Base):
     next_manual_at: Mapped[float] = mapped_column(Float, default=0)
     failures: Mapped[int] = mapped_column(Integer, default=0)
     error_code: Mapped[str | None] = mapped_column(String(80))
+    engine_backoff_until: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    engine_backoff_engine_id: Mapped[str | None] = mapped_column(String(32))
+    engine_backoff_code: Mapped[str | None] = mapped_column(String(80))
+    engine_backoff_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    site_cooldown_until: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    site_cooldown_code: Mapped[str | None] = mapped_column(String(80))
+    site_cooldown_engine_id: Mapped[str | None] = mapped_column(String(32))
+    site_cooldown_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    rate_limit_until: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    rate_limit_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class HotlistSnapshot(Base):

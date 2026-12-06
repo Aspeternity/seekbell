@@ -354,6 +354,74 @@ class _LocalTestHttpServer:
                         await writer.drain()
                     except OSError:
                         return
+            elif path == "/meta-refresh-rss":
+                html = (
+                    "<!doctype html><html><head>"
+                    '<meta http-equiv="refresh" content="0; url=/rss.xml">'
+                    "</head><body>Redirecting…</body></html>"
+                ).encode()
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/js-redirect-json":
+                html = (
+                    b"<!doctype html><html><head><title>Loading</title></head><body>"
+                    b"<script>setTimeout(() => "
+                    b"window.location.replace('/hotlist.json'), 80);</script>"
+                    b"</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/async-render-json":
+                html = (
+                    b"<!doctype html><html><head></head><body><pre></pre>"
+                    b"<script>"
+                    b"fetch('/hotlist.json').then(r => r.text()).then(t => {"
+                    b"  document.querySelector('pre').textContent = t;"
+                    b"  document.querySelector('script').remove();"
+                    b"});"
+                    b"</script></body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/js-redirect-forbidden":
+                html = (
+                    "<!doctype html><html><head></head><body>"
+                    "<script>"
+                    f"window.location.replace('http://127.0.0.1:{self.forbidden_port}/secret');"
+                    "</script></body></html>"
+                ).encode()
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/bom-rss.xml":
+                body = b"\xef\xbb\xbf" + rss(
+                    [
+                        {
+                            "id": 9902,
+                            "title": "BOM RSS Entry",
+                            "author": "bob",
+                            "summary": "With UTF-8 BOM",
+                        }
+                    ]
+                )
+                await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+            elif path == "/challenge-403":
+                html = (
+                    b"<!doctype html><html><head><title>Just a moment...</title></head>"
+                    b"<body>Checking your browser before accessing.</body></html>"
+                )
+                resp = (
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/html; charset=utf-8\r\n"
+                    b"Retry-After: 30\r\n"
+                    + f"Content-Length: {len(html)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + html
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif path == "/client-redirect-oversize":
+                html = (
+                    "<!doctype html><html><head>"
+                    '<meta http-equiv="refresh" content="0; url=/oversize-cl.xml">'
+                    "</head><body>Redirecting to large feed…</body></html>"
+                ).encode()
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
             else:
                 await self._send_fixed(writer, 404, "text/plain", b"not found")
         except Exception:
@@ -675,6 +743,136 @@ def test_real_cdp_oversize_chunked_gzip_and_cancel_boundaries(monkeypatch):
         finally:
             await eng.aclose()
             await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_dynamic_navigation_redirects_bom_and_challenge_boundaries(monkeypatch):
+    """Verify real Chromium CDP handles meta/JS redirects, async DOM, BOM & 403 challenge."""
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        forbidden = _LocalTestHttpServer()
+        await forbidden.start()
+        srv = _LocalTestHttpServer(forbidden_port=forbidden.port)
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Meta-refresh same-origin redirect -> final RSS parsed cleanly
+            meta_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/meta-refresh-rss",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert meta_res.status_code == 200
+            assert parse_rss(meta_res.body).entries[0].title == "Real CDP RSS Entry"
+
+            # 2. JS location.replace same-origin redirect -> final JSON parsed cleanly
+            js_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/js-redirect-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert js_res.status_code == 200
+            assert json.loads(js_res.body.decode())["items"][0]["title"] == "Real CDP Hotlist"
+
+            # 3. Async same-origin fetch populating <pre> -> unwrapped cleanly
+            async_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/async-render-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert async_res.status_code == 200
+            assert json.loads(async_res.body.decode())["items"][0]["title"] == "Real CDP Hotlist"
+
+            # 4. UTF-8 BOM RSS stripped and parsed cleanly
+            bom_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/bom-rss.xml",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert parse_rss(bom_res.body).entries[0].title == "BOM RSS Entry"
+
+            # 5. Cross-origin JS redirect to forbidden port is blocked and never reaches forbidden
+            with pytest.raises(SourceFailure) as bad_js:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/js-redirect-forbidden",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert bad_js.value.code == "http_302"
+            assert forbidden.requests == []
+
+            # 6. Same-origin client redirect to oversize document is still blocked by max_bytes
+            with pytest.raises(SourceFailure) as big_redir:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/client-redirect-oversize",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=128 * 1024,
+                    ),
+                    cfg,
+                )
+            assert big_redir.value.code == "response_too_large"
+
+            # 7. Explicit 403 challenge is immediately classified as access_challenge + Retry-After
+            with pytest.raises(SourceFailure) as chal:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/challenge-403",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert chal.value.code == "access_challenge"
+            assert chal.value.http_status == 403
+            assert chal.value.retry_after == 30
+
+            assert eng._active == 0
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            await forbidden.stop()
             cdp.stop()
 
     asyncio.run(scenario())

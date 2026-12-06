@@ -76,8 +76,55 @@ export interface ConnectionCheck {
   item_count: number | null
   engine_id?: EngineId
   engine_label?: string
+  configured_engine_id?: EngineId
+  configured_engine_label?: string
+  hotlist_engine_setting?: string
+  follows_rss?: boolean
+  external_service_status?:
+    | 'builtin'
+    | 'connected'
+    | 'unreachable'
+    | 'busy'
+    | 'unavailable'
+    | 'unknown'
+  data_format?: 'rss' | 'json'
+  source_url?: string | null
+  source_label?: string | null
+  period?: string
+  period_label?: string
   duration_ms?: number | null
   connect_ms?: number | null
   page_ms?: number | null
   http_status?: number | null
+  state_generation?: number | null
+  current_generation?: number
+  is_current_cycle?: boolean
+}
+
+export interface WebsiteRemovePreview {
+  website_id: string
+  name: string
+  linked_tasks: { id: string; name: string; enabled: boolean }[]
+  can_remove: boolean
+  active_leased_deliveries: number
+  can_delete_data: boolean
+  counts: {
+    posts: number
+    source_items: number
+    rule_hits: number
+    task_evaluations: number
+    outbox: number
+    pending_outbox: number
+    delivered_posts: number
+    manual_deliveries: number
+    source_runs: number
+    probes: number
+    system_events: number
+    hotlist_snapshots: number
+    seen_posts: number
+  }
+  total_records: number
+  site_cooldown_preserved: boolean
+  site_cooldown_until: number | null
+  confirmation: string
 }

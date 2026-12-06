@@ -1,18 +1,36 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { engineErrorText, engineLabel, formatTimingBreakdown } from '../collectors'
+import {
+  engineErrorText,
+  engineLabel,
+  externalServiceStatusLabel,
+  formatTimingBreakdown,
+} from '../collectors'
 import { formatTime } from '../store'
 import type { ConnectionCheck } from '../shared'
 
-const props = defineProps<{ result: ConnectionCheck; historical?: boolean }>()
+const props = defineProps<{
+  result: ConnectionCheck
+  historical?: boolean
+  kind?: 'rss' | 'hotlist'
+}>()
 const time = (value: number) => formatTime(new Date(value * 1000).toISOString())
+const isHotlist = computed(() => props.kind === 'hotlist' || !!props.result.period)
 const metricsLine = computed(() => {
   const parts: string[] = []
   if (props.result.engine_label || props.result.engine_id)
     parts.push('引擎：' + (props.result.engine_label || engineLabel(props.result.engine_id)))
+  const svc = externalServiceStatusLabel(props.result.external_service_status)
+  if (svc) parts.push(svc)
   if (props.result.http_status != null) parts.push('HTTP ' + props.result.http_status)
   const timing = formatTimingBreakdown(props.result)
   if (timing) parts.push('耗时 ' + timing)
+  return parts.join(' · ')
+})
+const sourceLine = computed(() => {
+  const parts: string[] = []
+  if (props.result.source_label) parts.push('来源：' + props.result.source_label)
+  if (props.result.data_format) parts.push('格式：' + props.result.data_format.toUpperCase())
   return parts.join(' · ')
 })
 </script>
@@ -26,7 +44,9 @@ const metricsLine = computed(() => {
       {{ historical ? '当时结果：' : ''
       }}{{
         result.status === 'success'
-          ? 'RSS 连接与解析成功'
+          ? isHotlist
+            ? '热榜连接与解析成功'
+            : 'RSS 连接与解析成功'
           : result.status === 'failure'
             ? '连接测试失败'
             : result.status === 'deferred'
@@ -34,7 +54,13 @@ const metricsLine = computed(() => {
               : '连接测试未完成'
       }}
     </strong>
-    <p v-if="result.status === 'success'">有效帖子 {{ result.item_count }} 条，仅检查，未入库。</p>
+    <p v-if="result.status === 'success'">
+      {{
+        isHotlist
+          ? `有效榜单条目 ${result.item_count} 条，仅检查，不影响正式缓存与刷新计划。`
+          : `有效帖子 ${result.item_count} 条，仅检查，未入库。`
+      }}
+    </p>
     <p v-else-if="result.status === 'deferred' && result.code === 'browser_busy'">
       外置浏览器并发已满，{{ historical ? '当时' : '本次' }}连接测试已延后。
     </p>
@@ -58,6 +84,7 @@ const metricsLine = computed(() => {
       <template v-if="result.code">（{{ result.code }}）</template>
     </p>
     <p v-if="metricsLine">{{ metricsLine }}</p>
+    <p v-if="sourceLine">{{ sourceLine }}</p>
     <p>{{ historical ? '测试时间' : '本次测试' }}：{{ time(result.started_at) }}</p>
   </div>
 </template>

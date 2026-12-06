@@ -76,6 +76,7 @@ SOURCE_GUIDES = {
     "feed_parse_error": _parse("RSS 解析失败"),
     "entry_count_mismatch": _parse("RSS 条目数量异常"),
     "no_valid_entries": _parse("RSS 中没有有效帖子"),
+    "invalid_snapshot": _parse("热榜数据结构无效或缺少必需字段"),
     "unsupported_source": Guide(
         "config",
         "来源地址与内置网站不一致",

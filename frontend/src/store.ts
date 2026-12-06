@@ -320,10 +320,25 @@ export async function saveWebsite(
       : '配置已保存；后台未运行，请查看运行中心。',
   )
 }
-export async function removeWebsite(id: string) {
-  await request('manage/websites/' + id, 'DELETE')
+export async function getWebsiteRemovePreview(id: string) {
+  return request<import('./shared').WebsiteRemovePreview>(
+    'manage/websites/' + id + '/remove-preview',
+  )
+}
+export async function removeWebsite(
+  id: string,
+  options?: { deleteData?: boolean; confirmation?: string },
+) {
+  const body = options?.deleteData
+    ? { delete_data: true, confirmation: options.confirmation }
+    : undefined
+  await request('manage/websites/' + id, 'DELETE', body)
   await refresh()
-  notify('网站已移除，历史身份与记录保留。')
+  notify(
+    options?.deleteData
+      ? '网站及相关业务数据已删除；重新添加后将重新建立基线。'
+      : '网站已移除，当前运行周期已结束，历史身份与记录保留。',
+  )
   return true
 }
 export async function saveTask(task: Task) {
@@ -384,6 +399,45 @@ export async function getWebsiteTest(id: string) {
 }
 export async function testWebsite(id: string) {
   return request<ConnectionCheck>('manage/websites/' + id + '/connection-test', 'POST', {})
+}
+export async function getWebsiteHotlistTest(id: string, period?: string) {
+  const query = period ? '?period=' + encodeURIComponent(period) : ''
+  return request<ConnectionCheck | null>(
+    'manage/websites/' + id + '/hotlist-connection-test' + query,
+  )
+}
+export async function testWebsiteHotlist(id: string, period?: string) {
+  return request<ConnectionCheck>(
+    'manage/websites/' + id + '/hotlist-connection-test',
+    'POST',
+    period ? { period } : {},
+  )
+}
+export interface OperationsResetResult {
+  ok: boolean
+  website_id: string
+  source_id?: string
+  state_generation: number
+  reset_at: number
+  fault_archived?: boolean
+  site_cooldown_until: number | null
+  site_cooldown_reason: string | null
+  site_cooldown_code: string | null
+  site_cooldown_label: string | null
+}
+export async function resetOperationsSource(websiteId: string) {
+  return request<OperationsResetResult>(
+    'manage/operations/sources/' + websiteId + '/reset',
+    'POST',
+    {},
+  )
+}
+export async function resetOperationsHotlist(websiteId: string) {
+  return request<OperationsResetResult>(
+    'manage/operations/hotlists/' + websiteId + '/reset',
+    'POST',
+    {},
+  )
 }
 export async function trialHistory(task: Task, limit: number) {
   const data = await request('manage/rules/history', 'POST', {

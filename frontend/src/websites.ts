@@ -24,6 +24,8 @@ export interface InstalledWebsite {
   engine_id: EngineId
   engine_available: boolean
   engine_status: string
+  failures?: number
+  pending_verify?: boolean
   health: 'pending' | 'healthy' | 'error'
   lastSuccess: string
   lastTest: string
