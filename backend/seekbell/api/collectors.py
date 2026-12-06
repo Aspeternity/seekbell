@@ -21,6 +21,7 @@ from seekbell.db.transactions import database_call
 from seekbell.services.collectors import (
     CollectorConflict,
     EngineInUse,
+    format_engine_in_use_detail,
     get_engine_state,
     list_engines,
     record_engine_check,
@@ -82,7 +83,7 @@ def save_collector(engine_id: ExternalEngineId, values: CollectorEngineUpdate, r
     except EngineInUse as error:
         return JSONResponse(
             {
-                "detail": str(error),
+                "detail": format_engine_in_use_detail(error.references),
                 "code": "engine_in_use",
                 "references": error.references,
             },

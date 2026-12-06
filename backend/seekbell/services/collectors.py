@@ -33,14 +33,18 @@ class CollectorConflict(ValueError):
     pass
 
 
+def format_engine_in_use_detail(references: list[dict[str, Any]]) -> str:
+    names = "、".join(_format_reference(ref) for ref in references)
+    return (
+        f"以下网站配置正在使用该采集引擎：{names}。"
+        "禁用后不会自动更改网站配置，受影响的采集将停止直到重新启用或切换引擎。"
+    )
+
+
 class EngineInUse(ValueError):
     def __init__(self, references: list[dict[str, Any]]):
         self.references = references
-        names = "、".join(_format_reference(ref) for ref in references)
-        super().__init__(
-            f"以下网站配置正在使用该采集引擎：{names}。"
-            "禁用后不会自动更改网站配置，受影响的采集将停止直到重新启用或切换引擎。"
-        )
+        super().__init__(format_engine_in_use_detail(references))
 
 
 def _format_reference(ref: dict[str, Any]) -> str:
