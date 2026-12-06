@@ -15,6 +15,7 @@ from seekbell.db.models import (
     Source,
     SourceItem,
     SourceRun,
+    SourceRunMetric,
     SourceState,
     Task,
     TaskEvaluation,
@@ -48,6 +49,48 @@ class Ingestion:
         self.engine = engine
         self.source_policy = source_policy or SourcePolicy()
 
+    def record_engine_blocked(
+        self,
+        source_id: str,
+        code: str,
+        *,
+        engine_id: str,
+        at: float,
+    ) -> bool:
+        """Record a config-blocked engine transition once without piling up failures or backoff."""
+        if re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
+            code = "engine_unavailable"
+        with write_session(self.engine) as session:
+            source = session.get(Source, source_id)
+            state = session.get(SourceState, source_id)
+            if source is None or state is None:
+                raise ValueError("Unknown source")
+            if state.last_error_code == code:
+                return False
+            state.last_attempt_at = at
+            state.last_error_code = code
+            # Keep existing next_attempt_at / site backoff untouched; re-enabling the engine
+            # resumes automatically once the normal schedule or origin backoff allows.
+            run = SourceRun(source_id=source_id, at=at, status="failure", code=code)
+            session.add(run)
+            session.flush()
+            session.add(
+                SourceRunMetric(
+                    run_id=run.id,
+                    engine_id=engine_id,
+                    duration_ms=0,
+                )
+            )
+            observe(
+                session,
+                "source:" + source_id,
+                True,
+                label=website_label(source.website_id) + " 官方 RSS",
+                code=code,
+                at=at,
+            )
+            return True
+
     def record_failure(
         self,
         source_id: str,
@@ -56,6 +99,7 @@ class Ingestion:
         at: float,
         retry_after: float | None = None,
         jitter: float = 0,
+        metrics: dict | None = None,
     ) -> float:
         if re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
             code = "source_error"
@@ -71,7 +115,20 @@ class Ingestion:
                 source.interval_seconds,
                 self.source_policy.retry_delay(state.failures, retry_after) + max(0, jitter),
             )
-            session.add(SourceRun(source_id=source_id, at=at, status="failure", code=code))
+            run = SourceRun(source_id=source_id, at=at, status="failure", code=code)
+            session.add(run)
+            if metrics is not None:
+                session.flush()
+                session.add(
+                    SourceRunMetric(
+                        run_id=run.id,
+                        engine_id=metrics.get("engine_id") or "httpx",
+                        duration_ms=metrics.get("duration_ms"),
+                        connect_ms=metrics.get("connect_ms"),
+                        page_ms=metrics.get("page_ms"),
+                        http_status=metrics.get("http_status"),
+                    )
+                )
             observe(
                 session,
                 "source:" + source_id,
@@ -82,7 +139,9 @@ class Ingestion:
             )
             return state.next_attempt_at
 
-    def ingest(self, source_id: str, batch: PostBatch, *, at: float) -> IngestReport:
+    def ingest(
+        self, source_id: str, batch: PostBatch, *, at: float, metrics: dict | None = None
+    ) -> IngestReport:
         with write_session(self.engine) as session:
             source = session.get(Source, source_id)
             state = session.get(SourceState, source_id)
@@ -262,21 +321,32 @@ class Ingestion:
             if window:
                 state.previous_window = window
             state.window_count = batch.raw_count
-            session.add(
-                SourceRun(
-                    source_id=source_id,
-                    at=at,
-                    status="success",
-                    code="baseline" if baseline else None,
-                    raw_count=batch.raw_count,
-                    new_posts=new_posts,
-                    hit_count=hit_count,
-                    queued_count=queued,
-                    insufficient_count=insufficient,
-                    possible_gap=gap,
-                    diagnostics=[asdict(item) for item in diagnostics],
-                )
+            run = SourceRun(
+                source_id=source_id,
+                at=at,
+                status="success",
+                code="baseline" if baseline else None,
+                raw_count=batch.raw_count,
+                new_posts=new_posts,
+                hit_count=hit_count,
+                queued_count=queued,
+                insufficient_count=insufficient,
+                possible_gap=gap,
+                diagnostics=[asdict(item) for item in diagnostics],
             )
+            session.add(run)
+            if metrics is not None:
+                session.flush()
+                session.add(
+                    SourceRunMetric(
+                        run_id=run.id,
+                        engine_id=metrics.get("engine_id") or "httpx",
+                        duration_ms=metrics.get("duration_ms"),
+                        connect_ms=metrics.get("connect_ms"),
+                        page_ms=metrics.get("page_ms"),
+                        http_status=metrics.get("http_status"),
+                    )
+                )
             return IngestReport(
                 "success",
                 baseline,

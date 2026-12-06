@@ -7,6 +7,8 @@ import time
 import httpx
 
 from seekbell.collectors.http import SOURCE_TOTAL_TIMEOUT, public_client
+from seekbell.collectors.httpx_engine import HttpxEngine
+from seekbell.collectors.manager import CollectionEngineManager
 from seekbell.collectors.rss import RssCollector
 from seekbell.db.models import Administrator
 from seekbell.db.transactions import database_call, write_session
@@ -18,7 +20,7 @@ from seekbell.services.disk import DiskWatch
 from seekbell.services.request_budget import WebsiteRequestBudget
 from seekbell.services.retention import HistoryRetention
 from seekbell.services.source_probe import ProbeConflict, check
-from seekbell.services.stalls import StallWatch
+from seekbell.services.stalls import LOOP_STALL_SECONDS, STALL_GRACE_SECONDS, StallWatch
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,7 @@ class Runtime:
         collector_timeout=SOURCE_TOTAL_TIMEOUT,
         request_budget=None,
         stall_check=15,
+        engine_manager: CollectionEngineManager | None = None,
     ):
         self.client = public_client(
             transport=http_transport,
@@ -45,13 +48,26 @@ class Runtime:
                 max_keepalive_connections=len(BUILTIN_ADAPTERS),
             ),
         )
+        httpx_engine = HttpxEngine(client=self.client, owns_client=False)
+        if engine_manager is None:
+            self.engine_manager = CollectionEngineManager(httpx_engine=httpx_engine)
+            self._owns_engine_manager = True
+        else:
+            # Share external engines (concurrency gates & Playwright driver) with HotlistService,
+            # while keeping this Runtime's dedicated HTTPX client/transport intact.
+            self.engine_manager = engine_manager
+            self.engine_manager.register(httpx_engine)
+            self._owns_engine_manager = False
         self.request_budget = request_budget or WebsiteRequestBudget(engine)
         self.retention = HistoryRetention(engine, tick=tick, disk=DiskWatch(engine))
         self.sources = {
             website_id: SourceRunner(
                 engine,
                 RssCollector(
-                    self.client, request_budget=self.request_budget, website_id=website_id
+                    self.client,
+                    request_budget=self.request_budget,
+                    website_id=website_id,
+                    engine_manager=self.engine_manager,
                 ),
                 source_id=adapter.source_id,
                 managed=True,
@@ -103,11 +119,23 @@ class Runtime:
         loops = {name: runner.last_loop_at for name, runner in runners.items()}
         finished = [source.last_loop_at for source in self.sources.values()]
         loops["collection"] = None if None in finished else min(finished)
+        active_collection_budget = max(
+            (source.active_timeout for source in self.sources.values()),
+            default=0.0,
+        )
+        collection_stall_after = max(
+            LOOP_STALL_SECONDS,
+            active_collection_budget + STALL_GRACE_SECONDS,
+        )
         return {
             **self.snapshot(),
             "started_at": self.started_at,
             "actors": {
-                name: {"alive": not task.done(), "last_loop_at": loops[name]}
+                name: {
+                    "alive": not task.done(),
+                    "last_loop_at": loops[name],
+                    **({"stall_after": collection_stall_after} if name == "collection" else {}),
+                }
                 for name, task in self.tasks.items()
             },
             "sources": {source.source_id: source.last_loop_at for source in self.sources.values()},
@@ -245,6 +273,8 @@ class Runtime:
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             # Actors have joined, including any shielded database work.
+            if self._owns_engine_manager:
+                await self.engine_manager.aclose()
             await self.client.aclose()
             self.status = "stopped"
 

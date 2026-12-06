@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from seekbell.api.auth import require_admin
 from seekbell.api.history import Paging
+from seekbell.collectors.base import ENGINE_HTTPX, EngineId, HotlistEngineId
 from seekbell.db.models import (
     NotificationTarget,
     OverviewPreferences,
@@ -17,6 +18,7 @@ from seekbell.db.models import (
     Task,
     TaskVersion,
     Website,
+    WebsiteEngineSettings,
     WebsiteInstallation,
     WorkspacePreferences,
 )
@@ -24,6 +26,11 @@ from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.posts import PostFields
 from seekbell.domain.rules import Rule, evaluate
 from seekbell.services import operations
+from seekbell.services.collectors import (
+    engine_summaries,
+    save_website_engines,
+    website_engine_status,
+)
 from seekbell.services.configuration import Configuration, TargetDeleteChanged, TargetInUse
 from seekbell.services.hotlist_settings import configuration as hotlist_configuration
 from seekbell.services.hotlist_settings import validate_settings as validate_hotlist_settings
@@ -54,11 +61,13 @@ class WebsiteInput(Input):
 class HotlistSettingsInput(Input):
     mode: Literal["recommended", "custom"]
     intervals: dict[str, int] = Field(default_factory=dict, max_length=16)
+    engine_id: HotlistEngineId | None = None
 
 
 class WebsiteUpdate(Input):
     enabled: bool
     interval: int = Field(ge=10, le=3600)
+    engine_id: EngineId | None = None
     hotlist: HotlistSettingsInput | None = None
 
 
@@ -115,6 +124,17 @@ def websites(session):
         website = session.get(Website, installation.website_id)
         source = session.scalar(select(Source).where(Source.website_id == website.id))
         state = session.get(SourceState, source.id)
+        eng = website_engine_status(session, website.id)
+        hotlist_cfg = hotlist_configuration(website.id, installation.hotlist_settings)
+        if hotlist_cfg is not None:
+            hotlist_cfg = {
+                **hotlist_cfg,
+                "engine_id": eng["hotlist_engine_id"],
+                "effective_engine_id": eng["effective_hotlist_engine_id"],
+                "engine_available": eng["hotlist_available"],
+                "engine_status": eng["hotlist_status_code"],
+            }
+        enabled = website.enabled and source.enabled
         result.append(
             {
                 "id": website.id,
@@ -129,11 +149,18 @@ def websites(session):
                         .limit(100)
                     ),
                 ),
-                "enabled": website.enabled and source.enabled,
+                "enabled": enabled,
                 "interval": source.interval_seconds,
-                "hotlist": hotlist_configuration(website.id, installation.hotlist_settings),
+                "engine_id": eng["rss_engine_id"],
+                "engine_available": eng["rss_available"],
+                "engine_status": eng["rss_status_code"],
+                "hotlist": hotlist_cfg,
                 "health": "error"
-                if state.last_error_code or request_state(session, website.id, time.time())[1]
+                if (
+                    state.last_error_code
+                    or request_state(session, website.id, time.time())[1]
+                    or (enabled and not eng["rss_available"])
+                )
                 else "healthy"
                 if state.last_success_at
                 else "pending",
@@ -179,6 +206,7 @@ def workspace(request: Request):
         )
         result = {
             "websites": websites(session),
+            "collectors": engine_summaries(session),
             "tasks": tasks(session),
             "settings": {
                 "workspaceName": preferences.name,
@@ -205,11 +233,20 @@ def add_website(values: WebsiteInput, request: Request):
         session.get(SourceState, source.id).needs_baseline = True
         position = (session.scalar(select(func.max(WebsiteInstallation.position))) or 0) + 1
         session.add(WebsiteInstallation(website_id=values.adapter_id, position=position))
+        if session.get(WebsiteEngineSettings, values.adapter_id) is None:
+            session.add(
+                WebsiteEngineSettings(
+                    website_id=values.adapter_id,
+                    rss_engine_id=ENGINE_HTTPX,
+                    hotlist_engine_id=ENGINE_HTTPX,
+                )
+            )
     return {"id": values.adapter_id}
 
 
 @router.put("/websites/{key}")
 def update_website(key: str, values: WebsiteUpdate, request: Request):
+    wake_hotlists = False
     with write_session(request.app.state.engine) as session:
         installed(session, key)
         adapter = BUILTIN_ADAPTERS.get(key)
@@ -217,6 +254,7 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
             raise HTTPException(422, "采集间隔小于该网站支持的最小值。")
         website = session.get(Website, key)
         source = session.scalar(select(Source).where(Source.website_id == key))
+        hotlist_engine_id = values.hotlist.engine_id if values.hotlist is not None else None
         if values.hotlist is not None:
             try:
                 settings = validate_hotlist_settings(
@@ -225,31 +263,46 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
             session.get(WebsiteInstallation, key).hotlist_settings = settings
-        # A hotlist-only edit must not move the monitoring schedule or baseline.
-        if (
+            wake_hotlists = True
+        if values.engine_id is not None or hotlist_engine_id is not None:
+            try:
+                save_website_engines(
+                    session,
+                    key,
+                    rss_engine_id=values.engine_id,
+                    hotlist_engine_id=hotlist_engine_id,
+                )
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+            wake_hotlists = True
+        # A hotlist-only or engine-only edit must not move the monitoring schedule or baseline.
+        if not (
             website.enabled == source.enabled == values.enabled
             and source.interval_seconds == values.interval
         ):
-            return {"ok": True}
-        state = session.get(SourceState, source.id)
-        if website.enabled and not values.enabled:
-            state.needs_baseline = True
-        was_enabled = website.enabled and source.enabled
-        website.enabled = source.enabled = values.enabled
-        source.interval_seconds = values.interval
-        if values.enabled:
-            now = time.time()
-            if state.failures:
-                earliest = (
-                    state.last_attempt_at + values.interval
-                    if state.last_attempt_at is not None
-                    else now
-                )
-                state.next_attempt_at = max(now, state.next_attempt_at, earliest)
-            elif not was_enabled:
-                state.next_attempt_at = now
-            elif state.last_attempt_at is not None:
-                state.next_attempt_at = max(now, state.last_attempt_at + values.interval)
+            state = session.get(SourceState, source.id)
+            if website.enabled and not values.enabled:
+                state.needs_baseline = True
+            was_enabled = website.enabled and source.enabled
+            website.enabled = source.enabled = values.enabled
+            source.interval_seconds = values.interval
+            if values.enabled:
+                now = time.time()
+                if state.failures:
+                    earliest = (
+                        state.last_attempt_at + values.interval
+                        if state.last_attempt_at is not None
+                        else now
+                    )
+                    state.next_attempt_at = max(now, state.next_attempt_at, earliest)
+                elif not was_enabled:
+                    state.next_attempt_at = now
+                elif state.last_attempt_at is not None:
+                    state.next_attempt_at = max(now, state.last_attempt_at + values.interval)
+    if wake_hotlists:
+        hotlists = getattr(request.app.state, "hotlists", None)
+        if hotlists is not None:
+            hotlists.wake(nudge=True)
     return {"ok": True}
 
 
@@ -271,6 +324,10 @@ def remove_website(key: str, request: Request):
         source = session.scalar(select(Source).where(Source.website_id == key))
         source.enabled = False
         session.get(SourceState, source.id).needs_baseline = True
+        eng = session.get(WebsiteEngineSettings, key)
+        if eng is not None:
+            eng.rss_engine_id = ENGINE_HTTPX
+            eng.hotlist_engine_id = ENGINE_HTTPX
         session.delete(session.get(WebsiteInstallation, key))
     return {"ok": True}
 

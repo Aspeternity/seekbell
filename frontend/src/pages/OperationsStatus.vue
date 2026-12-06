@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { engineShortLabel, formatTimingBreakdown } from '../collectors'
 import AppSelect from '../components/AppSelect.vue'
 import Icon from '../components/Icon.vue'
 import Pagination from '../components/Pagination.vue'
@@ -122,6 +123,37 @@ function sourceState(row: SourceRow): { tone: Tone; text: string } {
 const codeNode = (node: StatusNode) => node.state === 'failed' || node.state === 'stale'
 const nodeDetail = (node: StatusNode) =>
   codeNode(node) ? '' : [node.detail, node.at ? ago(node.at) : ''].filter(Boolean).join(' ')
+function sourceMetricsText(row: SourceRow): string {
+  const run = row.last_run
+  if (!run) return ''
+  const parts: string[] = []
+  if (run.engine_label || run.engine_id)
+    parts.push('引擎 ' + (run.engine_label || engineShortLabel(run.engine_id)))
+  if (run.http_status != null) parts.push('HTTP ' + run.http_status)
+  const timing = formatTimingBreakdown(run)
+  if (timing) parts.push('耗时 ' + timing)
+  if (run.item_count != null) parts.push(run.item_count + ' 条')
+  return parts.join(' · ')
+}
+function hotlistMetricsText(site: HotlistSite, item: HotlistSite['lists'][number]): string {
+  const parts: string[] = []
+  const configured = item.configured_engine_id || site.effective_engine_id || ''
+  if (item.snapshot_engine_id && item.snapshot_engine_id !== configured) {
+    parts.push('缓存来自 ' + engineShortLabel(item.snapshot_engine_id))
+  }
+  if (
+    item.last_engine_id &&
+    item.last_engine_id !== configured &&
+    item.last_engine_id !== item.snapshot_engine_id
+  ) {
+    parts.push('上次尝试 ' + engineShortLabel(item.last_engine_id))
+  }
+  if (item.http_status != null) parts.push('HTTP ' + item.http_status)
+  const timing = formatTimingBreakdown(item)
+  if (timing) parts.push(timing)
+  if (item.item_count != null) parts.push(item.item_count + ' 条')
+  return parts.join(' · ')
+}
 
 const targetStatus: Record<TargetRow['status'], string> = {
   enabled: '已启用',
@@ -478,6 +510,12 @@ await untilShown(() => status.ready() && history.ready())
                   >
                     {{ row.name }}
                   </button>
+                  <span
+                    v-if="row.engine_id"
+                    class="small-badge"
+                    :class="row.engine_status && row.engine_status !== 'ok' ? 'rose' : 'neutral'"
+                    >{{ engineShortLabel(row.engine_id) }}</span
+                  >
                   <span class="ops-state" :class="'tone-' + sourceState(row).tone"
                     ><i class="ops-dot" />{{ sourceState(row).text }}</span
                   >
@@ -524,6 +562,7 @@ await untilShown(() => status.ready() && history.ready())
                   </li>
                 </ol>
                 <p v-if="!sourceIdle(row)" class="ops-row-times">
+                  <span v-if="sourceMetricsText(row)">{{ sourceMetricsText(row) }}</span>
                   <span :title="stamp(row.last_success_at)"
                     >最近成功 {{ ago(row.last_success_at) }}</span
                   >
@@ -630,6 +669,13 @@ await untilShown(() => status.ready() && history.ready())
                 <span class="icon-tile ops-row-icon orange"><Icon name="spark" :size="17" /></span>
                 <div class="ops-row-name">
                   <strong>{{ site.name }}</strong>
+                  <span
+                    v-if="site.effective_engine_id || site.engine_id"
+                    class="small-badge"
+                    :class="site.engine_status && site.engine_status !== 'ok' ? 'rose' : 'neutral'"
+                    >{{ engineShortLabel(site.effective_engine_id || site.engine_id)
+                    }}{{ site.engine_id === 'follow' ? ' · 跟随' : '' }}</span
+                  >
                   <span class="ops-state" :class="'tone-' + hotlistState(site).tone"
                     ><i class="ops-dot" />{{ hotlistState(site).text }}</span
                   >
@@ -673,6 +719,12 @@ await untilShown(() => status.ready() && history.ready())
                     <small v-else-if="!codeNode(item) && nodeDetail(item)">{{
                       nodeDetail(item)
                     }}</small>
+                    <small v-if="hotlistMetricsText(site, item)">{{
+                      hotlistMetricsText(site, item)
+                    }}</small>
+                    <small v-if="item.next_attempt_at" :title="stamp(item.next_attempt_at)"
+                      >下次尝试 {{ ago(item.next_attempt_at) }}</small
+                    >
                   </li>
                 </ol>
               </div>

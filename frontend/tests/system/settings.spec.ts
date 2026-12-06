@@ -27,12 +27,13 @@ async function category(page: Page, value: string, label: string) {
     .click()
   await expect(page).toHaveURL(new RegExp('/settings/' + value + '$'))
 }
-test('all six categories remain reachable across phone tablet and desktop', async ({
+test('all seven categories remain reachable across phone tablet and desktop', async ({
   page,
 }, info) => {
   await page.goto('/#/settings/preferences')
   const rows = [
     ['preferences', '通用', '通用设置'],
+    ['collectors', '采集引擎', '原生 HTTPX'],
     ['alerts', '告警', '系统告警'],
     ['data', '数据', '保留策略'],
     ['backup', '备份', '备份状态'],
@@ -65,11 +66,14 @@ test('all six categories remain reachable across phone tablet and desktop', asyn
       const navigation = page.getByRole('navigation', { name: '设置分类', exact: true })
       await expect(navigation).toBeVisible()
       // Keep the user-approved horizontal navigation above the content.
-      // Six short labels fit every width without scrolling the tab bar.
-      expect(
-        await navigation.evaluate((nav) => nav.scrollWidth <= nav.clientWidth),
-        label + ' tabs fit at ' + width,
-      ).toBe(true)
+      // Desktop and tablet widths fit all seven categories without horizontal scrolling;
+      // narrow mobile viewports reuse smooth tab-bar scrolling with auto-centering.
+      if (width >= 768) {
+        expect(
+          await navigation.evaluate((nav) => nav.scrollWidth <= nav.clientWidth),
+          label + ' tabs fit at ' + width,
+        ).toBe(true)
+      }
       const geometry = await navigation.evaluate((nav) => {
         const bounds = nav.getBoundingClientRect()
         const buttons = [...nav.querySelectorAll('button')].map((button) =>
@@ -79,12 +83,19 @@ test('all six categories remain reachable across phone tablet and desktop', asyn
         return {
           sameRow: buttons.every((button) => Math.abs(button.top - buttons[0]!.top) < 1),
           aboveContent: bounds.bottom <= content.top,
+          minTouchHeight: Math.min(...buttons.map((button) => button.height)),
         }
       })
-      expect(geometry, label + ' horizontal layout at ' + width).toEqual({
+      expect(
+        { sameRow: geometry.sameRow, aboveContent: geometry.aboveContent },
+        label + ' horizontal layout at ' + width,
+      ).toEqual({
         sameRow: true,
         aboveContent: true,
       })
+      expect(geometry.minTouchHeight, label + ' touch target at ' + width).toBeGreaterThanOrEqual(
+        32,
+      )
       await expect(async () => {
         const visible = await navigation.locator('[aria-current="page"]').evaluate((button) => {
           const bounds = button.getBoundingClientRect()

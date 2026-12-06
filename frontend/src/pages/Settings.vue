@@ -5,6 +5,7 @@ import AboutSettings from './AboutSettings.vue'
 import AccountSettings from './AccountSettings.vue'
 import AlertsSettings from './AlertsSettings.vue'
 import BackupSettings from './BackupSettings.vue'
+import CollectorSettings from './CollectorSettings.vue'
 import DataSettings from './DataSettings.vue'
 import Preferences from './Preferences.vue'
 const props = defineProps<{ tab?: string }>()
@@ -50,6 +51,10 @@ onBeforeUnmount(() => tabResize?.disconnect())
       <!-- The previous category stays until the next one has its data (viewReady.ts). -->
       <Suspense suspensible>
         <Preferences v-if="selectedTab === 'preferences'" @dirty="emit('dirty', $event)" />
+        <CollectorSettings
+          v-else-if="selectedTab === 'collectors'"
+          @dirty="emit('dirty', $event)"
+        />
         <AlertsSettings v-else-if="selectedTab === 'alerts'" @dirty="emit('dirty', $event)" />
         <DataSettings v-else-if="selectedTab === 'data'" @dirty="emit('dirty', $event)" />
         <BackupSettings v-else-if="selectedTab === 'backup'" @dirty="emit('dirty', $event)" />

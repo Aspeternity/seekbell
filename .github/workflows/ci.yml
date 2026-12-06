@@ -106,7 +106,7 @@ jobs:
       fail-fast: false
       matrix:
         suites:
-          - ui hotlist history evaluations
+          - ui hotlist history evaluations collectors
           - system history-ui-fixes live first-entry
           - linuxdo runtime approved-ui operations
           - sending workspace-stability diagnostics content-stability backup loading retention
@@ -134,7 +134,13 @@ jobs:
       - name: Browser suites
         env:
           SUITES: ${{ matrix.suites }}
-        run: for suite in $SUITES; do pnpm --dir frontend "test:$suite"; done
+        run: |
+          for suite in $SUITES; do
+            pnpm --dir frontend "test:$suite"
+            if [ "$suite" = "collectors" ]; then
+              SEEKBELL_REQUIRE_REAL_BROWSER=1 uv run --frozen pytest -q tests/test_cloakbrowser_real_cdp.py
+            fi
+          done
       # Playwright keeps a trace for each failed test; keep it to diagnose CI-only failures.
       - name: Keep failed browser traces
         if: failure()

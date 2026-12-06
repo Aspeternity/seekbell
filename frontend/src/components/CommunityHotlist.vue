@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { engineErrorText, isConfigBlockedCode } from '../collectors'
 import AppSelect from './AppSelect.vue'
 import Icon from './Icon.vue'
 import ReadRegion from './ReadRegion.vue'
@@ -114,7 +115,7 @@ const showWaiting = computed(
   () =>
     snapshot.value?.status === 'waiting' &&
     (!hasSnapshot.value ||
-      !['source_busy', 'source_cooldown', 'collection_priority'].includes(
+      !['source_busy', 'source_cooldown', 'collection_priority', 'browser_busy'].includes(
         snapshot.value.error_code || '',
       )),
 )
@@ -281,13 +282,15 @@ await untilShown(
                 <span>{{
                   snapshot.error_code === 'collection_priority'
                     ? '优先完成新帖采集，随后更新榜单。'
-                    : snapshot.error_code === 'access_challenge'
-                      ? '本站请求遇到 Cloudflare 验证，本次榜单更新已延后。'
-                      : snapshot.error_code === 'http_429'
-                        ? '本站请求受限（429），本次榜单更新已延后。'
-                        : snapshot.error_code === 'http_403'
-                          ? '本站来源拒绝访问，本次榜单更新已延后。'
-                          : '正在等待同站请求间隔，稍后自动重试。'
+                    : snapshot.error_code === 'browser_busy'
+                      ? '外置浏览器并发已满，本次榜单更新已延后。'
+                      : snapshot.error_code === 'access_challenge'
+                        ? '本站请求遇到 Cloudflare 验证，本次榜单更新已延后。'
+                        : snapshot.error_code === 'http_429'
+                          ? '本站请求受限（429），本次榜单更新已延后。'
+                          : snapshot.error_code === 'http_403'
+                            ? '本站来源拒绝访问，本次榜单更新已延后。'
+                            : '正在等待同站请求间隔，稍后自动重试。'
                 }}</span>
                 <span>预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。</span>
               </p>
@@ -310,11 +313,25 @@ await untilShown(
                 <span v-else-if="snapshot.error_code === 'http_429'"
                   >来源请求受限（429），正在等待允许重试。</span
                 >
-                <span>预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。</span>
+                <span
+                  v-else-if="snapshot.error_code && snapshot.error_code !== 'source_unavailable'"
+                >
+                  {{ engineErrorText(snapshot.error_code) }}
+                </span>
+                <span v-if="!isConfigBlockedCode(snapshot.error_code)">
+                  预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。
+                </span>
                 <span v-if="snapshot.fetched_at"
                   >上次成功获取：{{ stamp(snapshot.fetched_at) }}。</span
                 >
-                <button class="text-link" @click="follow">重试</button>
+                <button
+                  v-if="isConfigBlockedCode(snapshot.error_code)"
+                  class="text-link"
+                  @click="emit('navigate', '/settings/collectors')"
+                >
+                  采集引擎设置
+                </button>
+                <button v-else class="text-link" @click="follow">重试</button>
               </p>
               <ol v-if="items.length" class="hotlist-list">
                 <li v-for="item in items" :key="item.id">

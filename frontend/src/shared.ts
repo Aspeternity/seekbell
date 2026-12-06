@@ -1,3 +1,4 @@
+import type { CollectorSummary, EngineId } from './collectors'
 import type { OverviewModule } from './overviewPreferences'
 import type { Task } from './model'
 import type { InstalledWebsite } from './websites'
@@ -23,6 +24,7 @@ export interface WorkspaceState {
   tasks: Task[]
   targets: Target[]
   websites: InstalledWebsite[]
+  collectors: CollectorSummary[]
   settings: {
     workspaceName: string
     workspaceDescription: string
@@ -72,4 +74,10 @@ export interface ConnectionCheck {
   status: 'success' | 'failure' | 'unknown' | 'deferred'
   code: string | null
   item_count: number | null
+  engine_id?: EngineId
+  engine_label?: string
+  duration_ms?: number | null
+  connect_ms?: number | null
+  page_ms?: number | null
+  http_status?: number | null
 }

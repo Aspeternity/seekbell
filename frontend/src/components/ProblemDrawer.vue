@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { engineShortLabel, formatTimingBreakdown } from '../collectors'
 import Icon from './Icon.vue'
 import ReadRegion from './ReadRegion.vue'
 import { request } from '../store'
@@ -82,6 +83,15 @@ const alertLabels: Record<string, string> = {
   ...resultLabels,
   pending: '等待发送',
   cancelled: '已取消',
+}
+function recentMeta(row: ProblemDetail['recent'][number]): string {
+  const parts: string[] = []
+  if (row.engine_id) parts.push(engineShortLabel(row.engine_id))
+  if (row.http_status != null) parts.push('HTTP ' + row.http_status)
+  const timing = formatTimingBreakdown(row)
+  if (timing) parts.push(timing)
+  if (row.text) parts.push(row.text)
+  return parts.join(' · ')
 }
 function close() {
   panel.value?.close()
@@ -193,7 +203,7 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
             <div v-for="row in record.recent" :key="row.at + row.label" class="problem-log">
               <span>{{ stamp(row.at) }}</span>
               <strong :class="'tone-' + row.tone">{{ row.label }}</strong>
-              <span>{{ row.text }}</span>
+              <span>{{ record.kind === 'source' ? recentMeta(row) : row.text }}</span>
             </div>
           </section>
           <section v-if="record" class="drawer-section">

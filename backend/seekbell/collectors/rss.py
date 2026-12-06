@@ -1,7 +1,6 @@
 import asyncio
 import calendar
 import io
-import time
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from xml.etree.ElementTree import ParseError
@@ -11,12 +10,13 @@ import httpx
 from defusedxml import ElementTree
 from defusedxml.common import DefusedXmlException
 
-from seekbell.collectors.http import (
-    SOURCE_TIMEOUT,
-    public_response,
-    source_failure,
-    timeout_code,
+from seekbell.collectors.base import (
+    ENGINE_HTTPX,
+    FetchRequest,
+    FetchResult,
 )
+from seekbell.collectors.httpx_engine import HttpxEngine
+from seekbell.collectors.manager import CollectionEngineManager, EngineSnapshot
 from seekbell.domain.errors import SourceFailure
 from seekbell.domain.posts import Diagnostic, ParsedFeed, SourceEntry
 
@@ -123,64 +123,131 @@ def parse_rss(data: bytes, *, max_bytes: int = MAX_RESPONSE_BYTES) -> ParsedFeed
 class RssCollector:
     def __init__(
         self,
-        client: httpx.AsyncClient,
+        client: httpx.AsyncClient | None = None,
         *,
         max_bytes: int = MAX_RESPONSE_BYTES,
         request_budget=None,
         website_id=None,
+        engine_manager: CollectionEngineManager | None = None,
     ):
         self.client = client
         self.max_bytes = max_bytes
         self._limit = asyncio.Semaphore(1)
         self.request_budget, self.website_id = request_budget, website_id
+        self.engine_manager = engine_manager
+        self._default_engine = (
+            HttpxEngine(client=client, owns_client=False) if client is not None else None
+        )
 
-    async def fetch(self, url: str, *, manual=False) -> ParsedFeed:
+    def total_timeout(
+        self, engine_id: str = ENGINE_HTTPX, engine_config: dict | None = None
+    ) -> float:
+        if self.engine_manager is not None:
+            return self.engine_manager.total_timeout(engine_id, engine_config)
+        if self._default_engine is not None:
+            return self._default_engine.total_timeout(engine_config)
+        return 35.0
+
+    async def fetch(
+        self,
+        url: str,
+        *,
+        manual=False,
+        engine_id: str = ENGINE_HTTPX,
+        engine_config: dict | None = None,
+        engine_snapshot: EngineSnapshot | None = None,
+    ) -> ParsedFeed:
+        feed, _ = await self.fetch_with_metadata(
+            url,
+            manual=manual,
+            engine_id=engine_id,
+            engine_config=engine_config,
+            engine_snapshot=engine_snapshot,
+        )
+        return feed
+
+    async def fetch_with_metadata(
+        self,
+        url: str,
+        *,
+        manual=False,
+        engine_id: str = ENGINE_HTTPX,
+        engine_config: dict | None = None,
+        engine_snapshot: EngineSnapshot | None = None,
+        timeout: float | None = None,
+    ) -> tuple[ParsedFeed, FetchResult]:
+        if engine_snapshot is not None and not engine_snapshot.available:
+            raise SourceFailure(
+                engine_snapshot.blocked_code or "engine_unavailable",
+                engine=engine_snapshot.engine_id,
+                duration_ms=0,
+            )
         if self.request_budget is None:
-            return await self._fetch(url)
-        async with self.request_budget.request(
-            self.website_id, **({"manual": True} if manual else {})
-        ):
-            return await self._fetch(url)
-
-    async def _fetch(self, url: str) -> ParsedFeed:
-        async with self._limit:
-            try:
-                async with public_response(
-                    self.client,
+            if timeout is None:
+                return await self._fetch(
                     url,
-                    timeout=SOURCE_TIMEOUT,
-                    headers={
-                        "Accept": "application/rss+xml, application/xml, text/xml",
-                        "Accept-Encoding": "identity",
-                        "User-Agent": "SeekBell/0.1",
-                    },
-                ) as response:
-                    failure = source_failure(response, time.time())
-                    if failure is not None:
-                        raise failure
-                    content_type = response.headers.get("content-type", "").split(";", 1)[0]
-                    if content_type.lower() not in (
-                        "application/rss+xml",
-                        "application/xml",
-                        "text/xml",
-                    ):
-                        raise SourceFailure("unexpected_content_type")
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        raise SourceFailure("unsupported_content_encoding")
-                    try:
-                        declared = int(response.headers.get("content-length", "0"))
-                    except ValueError:
-                        declared = 0
-                    if declared > self.max_bytes:
-                        raise SourceFailure("response_too_large")
-                    parts, size = [], 0
-                    async for chunk in response.aiter_raw(chunk_size=64 * 1024):
-                        size += len(chunk)
-                        if size > self.max_bytes:
-                            raise SourceFailure("response_too_large")
-                        parts.append(chunk)
-                return await asyncio.to_thread(parse_rss, b"".join(parts), max_bytes=self.max_bytes)
-            except httpx.TimeoutException as error:
-                raise SourceFailure(timeout_code(error)) from None
-            except httpx.HTTPError:
-                raise SourceFailure("transport_error") from None
+                    engine_id=engine_id,
+                    engine_config=engine_config,
+                    engine_snapshot=engine_snapshot,
+                )
+            async with asyncio.timeout(timeout):
+                return await self._fetch(
+                    url,
+                    engine_id=engine_id,
+                    engine_config=engine_config,
+                    engine_snapshot=engine_snapshot,
+                )
+        async with self.request_budget.request(
+            self.website_id,
+            **({"manual": True} if manual else {}),
+            timeout=timeout,
+            timeout_error_code="timeout" if engine_id == ENGINE_HTTPX else "page_load_timeout",
+        ):
+            return await self._fetch(
+                url,
+                engine_id=engine_id,
+                engine_config=engine_config,
+                engine_snapshot=engine_snapshot,
+            )
+
+    async def _fetch(
+        self,
+        url: str,
+        *,
+        engine_id: str = ENGINE_HTTPX,
+        engine_config: dict | None = None,
+        engine_snapshot: EngineSnapshot | None = None,
+    ) -> tuple[ParsedFeed, FetchResult]:
+        async with self._limit:
+            request = FetchRequest(
+                url=url,
+                expected_format="rss",
+                website_id=self.website_id or "nodeseek",
+                accept="application/rss+xml, application/xml, text/xml",
+                max_bytes=self.max_bytes,
+                purpose="rss",
+            )
+            if self.engine_manager is not None:
+                result = await self.engine_manager.fetch(
+                    engine_id,
+                    request,
+                    engine_config,
+                    snapshot=engine_snapshot,
+                )
+            elif self._default_engine is not None and engine_id == ENGINE_HTTPX:
+                result = await self._default_engine.fetch(request, engine_config)
+            else:
+                raise SourceFailure("engine_unavailable", engine=engine_id, duration_ms=0)
+            try:
+                feed = await asyncio.to_thread(parse_rss, result.body, max_bytes=self.max_bytes)
+            except SourceFailure as error:
+                raise SourceFailure(
+                    error.code,
+                    retry_after=error.retry_after,
+                    engine=result.engine,
+                    http_status=result.status_code,
+                    duration_ms=result.duration_ms,
+                    connect_ms=result.connect_ms,
+                    page_ms=result.page_ms,
+                ) from None
+            return feed, result

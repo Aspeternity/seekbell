@@ -40,6 +40,47 @@ class Website(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
+class CollectorEngine(Base):
+    __tablename__ = "collector_engines"
+    __table_args__ = (
+        CheckConstraint(
+            "id IN ('httpx','cloakbrowser','flaresolverr')",
+            name="ck_collector_engine_id",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    config: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    last_checked_at: Mapped[float | None] = mapped_column(Float)
+    last_status: Mapped[str | None] = mapped_column(String(32))
+    last_error_code: Mapped[str | None] = mapped_column(String(80))
+    last_check_result: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+
+
+class WebsiteEngineSettings(Base):
+    __tablename__ = "website_engine_settings"
+    __table_args__ = (
+        CheckConstraint(
+            "rss_engine_id IN ('httpx','cloakbrowser','flaresolverr')",
+            name="ck_website_rss_engine",
+        ),
+        CheckConstraint(
+            "hotlist_engine_id IN ('follow','httpx','cloakbrowser','flaresolverr')",
+            name="ck_website_hotlist_engine",
+        ),
+    )
+
+    website_id: Mapped[str] = mapped_column(ForeignKey("websites.id"), primary_key=True)
+    rss_engine_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("collector_engines.id"), default="httpx", server_default="httpx"
+    )
+    hotlist_engine_id: Mapped[str] = mapped_column(
+        String(32), default="httpx", server_default="httpx"
+    )
+
+
 class Source(Base):
     __tablename__ = "sources"
     __table_args__ = (CheckConstraint("interval_seconds >= 1", name="ck_source_interval"),)
@@ -84,6 +125,20 @@ class SourceRun(Base):
     diagnostics: Mapped[list] = mapped_column(JSON, default=list)
 
 
+class SourceRunMetric(Base):
+    """Engine and timing diagnostics paired 1:1 with a SourceRun."""
+
+    __tablename__ = "source_run_metrics"
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("source_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    engine_id: Mapped[str] = mapped_column(String(32), default="httpx", server_default="httpx")
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    connect_ms: Mapped[int | None] = mapped_column(Integer)
+    page_ms: Mapped[int | None] = mapped_column(Integer)
+    http_status: Mapped[int | None] = mapped_column(Integer)
+
+
 class SourceProbe(Base):
     """Last explicit connection check; independent from collection/baseline history."""
 
@@ -95,6 +150,11 @@ class SourceProbe(Base):
     status: Mapped[str] = mapped_column(String(32))
     code: Mapped[str | None] = mapped_column(String(80))
     item_count: Mapped[int | None] = mapped_column(Integer)
+    engine_id: Mapped[str] = mapped_column(String(32), default="httpx", server_default="httpx")
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    connect_ms: Mapped[int | None] = mapped_column(Integer)
+    page_ms: Mapped[int | None] = mapped_column(Integer)
+    http_status: Mapped[int | None] = mapped_column(Integer)
 
 
 class NotificationTarget(Base):
@@ -521,4 +581,5 @@ class HotlistSnapshot(Base):
     period: Mapped[str] = mapped_column(String(32), primary_key=True)
     fetched_at: Mapped[float] = mapped_column(Float)
     source_updated_at: Mapped[float | None] = mapped_column(Float)
+    engine_id: Mapped[str | None] = mapped_column(String(32))
     items: Mapped[list] = mapped_column(JSON)

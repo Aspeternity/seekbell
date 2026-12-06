@@ -39,10 +39,25 @@ with sqlite3.connect('/data/seekbell.sqlite3') as connection:
     assert connection.execute('SELECT id, enabled FROM sources ORDER BY id').fetchall() == [
         ('linuxdo-rss', 0), ('nodeseek-rss', 0)
     ]
+    engines = connection.execute(
+        'SELECT id, enabled FROM collector_engines ORDER BY id'
+    ).fetchall()
+    assert engines == [('cloakbrowser', 0), ('flaresolverr', 0), ('httpx', 1)]
     assert connection.execute('SELECT COUNT(*) FROM notification_targets').fetchone() == (0,)
+# Verify Playwright CDP driver starts offline (libatomic1 present) with no local Chromium binary.
+import asyncio
+from pathlib import Path
+from playwright.async_api import async_playwright
+async def _check_pw():
+    pw = await async_playwright().start()
+    exe = Path(pw.chromium.executable_path)
+    await pw.stop()
+    assert not exe.exists(), f'Unexpected bundled browser binary: {exe}'
+asyncio.run(_check_pw())
+for browser_dir in (Path('/ms-playwright'), Path('/home/seekbell/.cache/ms-playwright')):
+    assert not browser_dir.exists()
 # Verify the installed wheel includes channel schemas and working encryption.
 import tempfile
-from pathlib import Path
 from seekbell.notifiers.configs import channel_schemas
 from seekbell.notifiers.credentials import CredentialVault
 from seekbell.notifiers.registry import NotifierRegistry
@@ -102,6 +117,12 @@ if not workspace["tasks"]:
     })
 workspace = request("manage/workspace")
 assert len(workspace["websites"]) == 1 and len(workspace["tasks"]) == 1
+assert workspace["websites"][0]["engine_id"] == "httpx"
+assert [c["id"] for c in workspace["collectors"]] == ["httpx", "cloakbrowser", "flaresolverr"]
+collectors = request("manage/collectors")
+assert [e["id"] for e in collectors["engines"]] == ["httpx", "cloakbrowser", "flaresolverr"]
+assert collectors["components"]["httpx"]["version"]
+assert collectors["components"]["playwright"]["version"]
 assert workspace["tasks"][0]["description"] == "Retained across service restart"
 assert "url" not in workspace["targets"][0]["config"]
 assert workspace["runtime_active"] and workspace["runtime"]["status"] == "running"

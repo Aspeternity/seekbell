@@ -1,7 +1,13 @@
+import type { EngineId, HotlistEngineId } from './collectors'
+
 export interface HotlistConfiguration {
   provider: string
   provider_url: string
   mode: 'recommended' | 'custom'
+  engine_id?: HotlistEngineId
+  effective_engine_id?: EngineId
+  engine_available?: boolean
+  engine_status?: string
   periods: {
     id: string
     label: string
@@ -13,16 +19,19 @@ export interface HotlistConfiguration {
 export interface HotlistDraft {
   mode: 'recommended' | 'custom'
   minutes: Record<string, number>
+  engine_id: HotlistEngineId
 }
 export interface HotlistSettingsInput {
   mode: 'recommended' | 'custom'
   intervals: Record<string, number>
+  engine_id?: HotlistEngineId
 }
 export function hotlistDraft(config: HotlistConfiguration | null | undefined): HotlistDraft | null {
   return config
     ? {
         mode: config.mode,
         minutes: Object.fromEntries(config.periods.map((p) => [p.id, p.interval_seconds / 60])),
+        engine_id: config.engine_id || 'httpx',
       }
     : null
 }
@@ -44,5 +53,6 @@ export function hotlistInput(draft: HotlistDraft): HotlistSettingsInput {
       draft.mode === 'custom'
         ? Object.fromEntries(Object.entries(draft.minutes).map(([key, value]) => [key, value * 60]))
         : {},
+    engine_id: draft.engine_id,
   }
 }

@@ -1,14 +1,72 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import AppSelect from './AppSelect.vue'
+import Icon from './Icon.vue'
+import {
+  engineLabel,
+  engineStatusText,
+  type CollectorSummary,
+  type EngineId,
+  type HotlistEngineId,
+} from '../collectors'
 import type { HotlistConfiguration, HotlistDraft } from '../hotlistSettings'
 const props = defineProps<{
   config: HotlistConfiguration
   modelValue: HotlistDraft
+  collectors?: CollectorSummary[]
+  rssEngineId?: EngineId
   disabled?: boolean
 }>()
-const emit = defineEmits<{ 'update:modelValue': [value: HotlistDraft] }>()
+const emit = defineEmits<{
+  'update:modelValue': [value: HotlistDraft]
+  openCollectors: []
+}>()
+const effectiveRssEngine = computed<EngineId>(() => props.rssEngineId || 'httpx')
+const effectiveHotlistEngine = computed<EngineId>(() =>
+  props.modelValue.engine_id === 'follow'
+    ? effectiveRssEngine.value
+    : (props.modelValue.engine_id as EngineId),
+)
+const effectiveCollector = computed(() =>
+  (props.collectors || []).find((item) => item.id === effectiveHotlistEngine.value),
+)
+const engineOptions = computed(() => {
+  const list = props.collectors?.length
+    ? props.collectors
+    : [
+        {
+          id: 'httpx' as EngineId,
+          label: '原生 HTTPX',
+          builtin: true,
+          enabled: true,
+          available: true,
+          status_code: 'ok',
+          unavailable_reason: null,
+        },
+      ]
+  const rssAvailable = list.find((item) => item.id === effectiveRssEngine.value)?.available ?? true
+  return [
+    {
+      value: 'follow' as HotlistEngineId,
+      label: `跟随新帖采集引擎（当前：${engineLabel(effectiveRssEngine.value)}）`,
+      disabled: !rssAvailable && props.config.engine_id !== 'follow',
+    },
+    ...list.map((item) => ({
+      value: item.id as HotlistEngineId,
+      label: item.available ? item.label : `${item.label}（${engineStatusText(item.status_code)}）`,
+      disabled: !item.available && props.config.engine_id !== item.id,
+    })),
+  ]
+})
+function selectEngine(value: HotlistEngineId) {
+  emit('update:modelValue', {
+    ...props.modelValue,
+    engine_id: value,
+  })
+}
 function mode(value: 'recommended' | 'custom') {
   emit('update:modelValue', {
+    ...props.modelValue,
     mode: value,
     minutes:
       value === 'recommended'
@@ -44,6 +102,33 @@ function minutes(id: string, event: Event) {
         config.provider
       }}</a>
     </p>
+    <label class="field-label" for="hotlist-engine">采集引擎</label>
+    <AppSelect
+      id="hotlist-engine"
+      aria-label="热榜采集引擎"
+      :model-value="modelValue.engine_id"
+      :options="engineOptions"
+      :disabled="disabled"
+      @update:model-value="selectEngine"
+    />
+    <p class="field-help hotlist-engine-help">
+      可独立选择热榜采集引擎，或跟随新帖采集引擎；切换引擎不会清除已有热榜缓存。
+    </p>
+    <div
+      v-if="effectiveCollector && !effectiveCollector.available"
+      class="info-note hotlist-engine-warn"
+      role="status"
+    >
+      <Icon name="alert" :size="17" />
+      <p>
+        当前热榜实际引擎「{{ engineLabel(effectiveHotlistEngine) }}」不可用（{{
+          engineStatusText(effectiveCollector.status_code)
+        }}），将保留已有缓存直到恢复。
+        <button type="button" class="text-link" @click="emit('openCollectors')">
+          前往采集引擎设置
+        </button>
+      </p>
+    </div>
     <label class="field-label" for="hotlist-refresh-mode">刷新设置</label>
     <AppSelect
       id="hotlist-refresh-mode"
@@ -95,6 +180,12 @@ function minutes(id: string, event: Event) {
 .hotlist-provider a {
   color: var(--accent);
   overflow-wrap: anywhere;
+}
+.hotlist-engine-help {
+  margin-bottom: 14px;
+}
+.hotlist-engine-warn {
+  margin-bottom: 14px;
 }
 .hotlist-period-settings {
   margin-top: 14px;

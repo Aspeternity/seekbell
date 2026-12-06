@@ -12,6 +12,7 @@ from seekbell.services.alerts import observe
 logger = logging.getLogger(__name__)
 
 LOOP_STALL_SECONDS = 120
+STALL_GRACE_SECONDS = 30
 CODE = "loop_stalled"
 # Kept apart from `runtime:<name>`, which a crash raises and only a restart clears.
 PREFIX = "runtime:stall_"
@@ -25,7 +26,8 @@ LABELS = {
 
 def stalled(actor, started_at, at):
     last = actor["last_loop_at"] or started_at
-    return actor["alive"] and last is not None and at - last > LOOP_STALL_SECONDS
+    limit = max(LOOP_STALL_SECONDS, actor.get("stall_after") or 0)
+    return actor["alive"] and last is not None and at - last > limit
 
 
 class StallWatch:
