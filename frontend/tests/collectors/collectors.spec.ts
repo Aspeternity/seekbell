@@ -184,7 +184,7 @@ test('collector settings, website dual selectors, two-step disable and operation
   )
   await selectChoice(page.getByRole('combobox', { name: '热榜采集引擎', exact: true }), 'follow')
   await page.getByRole('button', { name: '保存设置', exact: true }).click()
-  await expect(page.getByRole('button', { name: '关闭', exact: true })).toBeVisible()
+  await expect(page.locator('.website-drawer-footer')).toContainText('设置已保存')
   await page.getByRole('button', { name: '关闭', exact: true }).click()
   await expect(nsCard).toContainText('CloakBrowser')
 

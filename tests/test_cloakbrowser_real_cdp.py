@@ -129,28 +129,40 @@ class _LocalChromiumCDP:
 
     async def start(self) -> None:
         self._profile_dir = tempfile.TemporaryDirectory(prefix="seekbell-cdp-")
-        self.proc = subprocess.Popen(
-            [
-                self.binary,
-                f"--remote-debugging-port={self.port}",
-                "--remote-debugging-address=127.0.0.1",
-                f"--user-data-dir={self._profile_dir.name}",
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--metrics-recording-only",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        stderr_path = Path(self._profile_dir.name) / "stderr.log"
+        headless_flag = (
+            "--headless" if "headless-shell" in Path(self.binary).name else "--headless=new"
         )
+        with stderr_path.open("wb") as stderr_file:
+            self.proc = subprocess.Popen(
+                [
+                    self.binary,
+                    headless_flag,
+                    f"--remote-debugging-port={self.port}",
+                    "--remote-debugging-address=127.0.0.1",
+                    f"--user-data-dir={self._profile_dir.name}",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    "--disable-background-networking",
+                    "--disable-sync",
+                    "--metrics-recording-only",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_file,
+            )
         deadline = time.monotonic() + 15.0
         async with httpx.AsyncClient(trust_env=False) as client:
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
-                    raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
+                    err_text = ""
+                    with suppress(Exception):
+                        err_text = stderr_path.read_text(encoding="utf-8", errors="replace")[:400]
+                    raise RuntimeError(
+                        f"Chromium ({self.binary}) exited early with code "
+                        f"{self.proc.returncode}: {err_text}"
+                    )
                 try:
                     resp = await client.get(f"{self.cdp_url}/json/version", timeout=0.5)
                     if resp.status_code == 200 and resp.json().get("webSocketDebuggerUrl"):
