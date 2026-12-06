@@ -534,8 +534,7 @@ def test_p0_02_hotlist_connection_test_reuses_pipeline_and_preserves_cache(tmp_p
 
     async def scenario():
         def handler(request):
-            url = str(request.url)
-            if "api.bimg.eu.org" in url:
+            if request.url.host == "api.bimg.eu.org":
                 return httpx.Response(
                     200,
                     headers={"Content-Type": "application/json"},
