@@ -74,7 +74,11 @@ networks:
 - 仅支持 `http://` 或 `https://` 基础地址（如 `http://cloakbrowser:9222`），禁止在地址中附带用户名/密码、查询参数或锚点。
 - SeekBell 通过 `GET /json/version`（启用 GeoIP 时附加 `?geoip=true`）获取 CDP WebSocket 地址，并校验其与已配置的 CDP 服务同主机，拒绝跨主机重定向。
 - 每次采集任务使用独立的临时 `BrowserContext` 与 `Page`，任务结束、超时或取消时保证先取消/回收子任务并只清理自己创建的资源，绝不关闭其他客户端使用的共享浏览器或外部 Context。
-- **浏览器侧请求边界**：SeekBell 在 `BrowserContext` 级别拦截请求，仅允许目标站主域及 Cloudflare 验证域的必要资源类型（`document` / `stylesheet` / `script` / `xhr` / `fetch`），拒绝私网/回环/CGNAT/云元数据/单标签内部主机名与混淆数字 IP，自动关闭弹窗页面（popup），并校验导航重定向链，拦截跨主机或指向内部地址的 3xx 重定向。
+- **浏览器侧请求边界与体积限制**：
+  - SeekBell 在 `BrowserContext` 级别拦截请求，仅允许目标站主域及 Cloudflare 验证域的必要资源类型（`document` / `stylesheet` / `script` / `xhr` / `fetch`），拒绝私网/回环/CGNAT/云元数据/单标签内部主机名与混淆数字 IP。
+  - 在完成主采集页创建并确立所有权后绑定弹窗监控，仅自动关闭非主页面的额外弹窗/新标签页（popup）。
+  - 通过 CDP `Fetch.enable`（`Response` 阶段）在浏览器跟随 3xx `Location` 之前拦截跨主机/私网重定向，并结合 `Network.requestWillBeSent` 与重定向链复核兜底。
+  - 响应体大小限制采用多层防御（`Content-Length` 响应头预检 + CDP `Network.enable` 资源缓冲上限 + `Network.dataReceived` 覆盖导航及 `response.body()` 阶段的尽最大努力流式提前中止 + `response.body()` 读取后权威字节数校验）；该机制**不是**外部 Chromium 进程内严格的零分配读前内存上限（与原生 HTTPX 的流式 `aiter_raw()` 字节截断不同，外部浏览器在页面/Context 中止完成前仍可能接收并缓存部分网络分块）。
 - **外置容器网络隔离要求（部署必读）**：
   - 浏览器实际 DNS 解析与出站 TCP 连接发生在外部 `cloakbrowser` / `flaresolverr` 容器内，应用层 URL 校验无法替代网络层隔离（例如 DNS Rebinding 场景）。
   - 严禁将 CloakBrowser CDP（`9222`）或 FlareSolverr（`8191`）端口暴露到公网或不可信局域网，仅允许通过私有 Docker 内网供 SeekBell 访问。

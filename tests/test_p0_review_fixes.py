@@ -1131,3 +1131,580 @@ def test_m06_hotlist_wake_from_sync_worker_thread_is_thread_safe():
         await hotlists.aclose()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# H06: Primary page is never mistaken for a popup when context emits "page"
+# ---------------------------------------------------------------------------
+
+
+def test_h06_primary_page_not_closed_when_context_emits_page_event():
+    async def scenario():
+        popup_closed = asyncio.Event()
+        primary_closed_during_goto = []
+
+        class FakePopup:
+            def __init__(self):
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+                popup_closed.set()
+
+        class PrimaryPage:
+            def __init__(self, cdp, ctx):
+                self._cdp = cdp
+                self._ctx = ctx
+                self.closed = False
+                self.popup_handlers = []
+
+            def on(self, event, handler):
+                if event == "popup":
+                    self.popup_handlers.append(handler)
+
+            async def goto(self, url, **kwargs):
+                # Yield so any wrongly-scheduled popup close on the primary page would fire!
+                await asyncio.sleep(0.02)
+                primary_closed_during_goto.append(self.closed)
+                assert not self.closed, "Primary collection page was mistakenly closed as a popup!"
+                # Emit a real secondary popup via context "page" event -> must be closed.
+                popup = FakePopup()
+                for cb in self._ctx.page_handlers:
+                    cb(popup)
+                # Also re-emit the primary page itself -> ownership guard must still ignore it!
+                for cb in self._ctx.page_handlers:
+                    cb(self)
+                await asyncio.sleep(0.02)
+                assert not self.closed
+                return FakeResponse(
+                    url="https://rss.nodeseek.com/",
+                    status=200,
+                    headers={"content-type": "application/rss+xml"},
+                    body=rss([{"id": 601, "title": "Primary Safe", "author": "alice"}]),
+                )
+
+            async def close(self):
+                self.closed = True
+
+        class PlaywrightLikeContext:
+            def __init__(self):
+                self.page_handlers = []
+                self.pages = []
+                self.cdp = FakeCdpSession()
+                self.closed = False
+
+            def on(self, event, handler):
+                if event == "page":
+                    self.page_handlers.append(handler)
+
+            async def route(self, pattern, handler):
+                pass
+
+            async def new_page(self):
+                page = PrimaryPage(self.cdp, self)
+                self.pages.append(page)
+                # Simulate real Playwright: context emits "page" for new_page() itself!
+                for cb in list(self.page_handlers):
+                    cb(page)
+                return page
+
+            async def new_cdp_session(self, page):
+                return self.cdp
+
+            async def close(self):
+                self.closed = True
+
+        ctx_holder = []
+
+        class FakeBrowser:
+            async def new_context(self, **kwargs):
+                ctx = PlaywrightLikeContext()
+                ctx_holder.append(ctx)
+                return ctx
+
+            async def close(self):
+                pass
+
+        async def pw_factory():
+            return type(
+                "PW",
+                (),
+                {
+                    "chromium": type(
+                        "C",
+                        (),
+                        {
+                            "connect_over_cdp": staticmethod(
+                                lambda *a, **kw: asyncio.sleep(0, result=FakeBrowser())
+                            )
+                        },
+                    )(),
+                    "stop": staticmethod(lambda: asyncio.sleep(0)),
+                },
+            )()
+
+        eng = CloakBrowserEngine(transport=_cloak_http_ok(), playwright_factory=pw_factory)
+        try:
+            res = await eng.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                {
+                    "cdp_url": "http://cloak.example.test:9222",
+                    "geoip": False,
+                    "connect_timeout": 10,
+                    "fetch_timeout": 20,
+                    "max_concurrency": 1,
+                },
+            )
+            assert res.status_code == 200
+            assert b"Primary Safe" in res.body
+            assert primary_closed_during_goto == [False]
+            assert popup_closed.is_set()
+            assert ctx_holder[0].closed is True
+            assert eng._active == 0
+        finally:
+            await eng.aclose()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# H07: Cleanup cancellation semantics (first cancel, repeated cancels, timeout, failure)
+# ---------------------------------------------------------------------------
+
+
+def test_h07_cleanup_cancellation_timeout_failure_single_and_repeated_cancels():
+    async def scenario():
+        cfg = {
+            "cdp_url": "http://cloak.example.test:9222",
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        req = FetchRequest(
+            url="https://rss.nodeseek.com/",
+            expected_format="rss",
+            website_id="nodeseek",
+            accept="application/rss+xml",
+        )
+
+        def build_engine(
+            *,
+            page_close_impl=None,
+            context_close_impl=None,
+            browser_close_impl=None,
+            cdp_detach_impl=None,
+            cleanup_grace=1.0,
+        ):
+            events = []
+
+            class TrackedCdp(FakeCdpSession):
+                async def detach(self):
+                    events.append("cdp.detach:start")
+                    if cdp_detach_impl:
+                        await cdp_detach_impl()
+                    self.detached = True
+                    events.append("cdp.detach:done")
+
+            class TrackedPage:
+                def __init__(self, cdp):
+                    self._cdp = cdp
+
+                async def goto(self, url, **kwargs):
+                    return FakeResponse(
+                        url="https://rss.nodeseek.com/",
+                        status=200,
+                        headers={"content-type": "application/rss+xml"},
+                        body=rss([{"id": 701, "title": "H07", "author": "bob"}]),
+                    )
+
+                async def close(self):
+                    events.append("page.close:start")
+                    if page_close_impl:
+                        await page_close_impl()
+                    events.append("page.close:done")
+
+            class TrackedContext:
+                def __init__(self):
+                    self.cdp = TrackedCdp()
+
+                async def route(self, pattern, handler):
+                    pass
+
+                async def new_page(self):
+                    return TrackedPage(self.cdp)
+
+                async def new_cdp_session(self, page):
+                    return self.cdp
+
+                async def close(self):
+                    events.append("context.close:start")
+                    if context_close_impl:
+                        await context_close_impl()
+                    events.append("context.close:done")
+
+            class TrackedBrowser:
+                async def new_context(self, **kwargs):
+                    return TrackedContext()
+
+                async def close(self):
+                    events.append("browser.close:start")
+                    if browser_close_impl:
+                        await browser_close_impl()
+                    events.append("browser.close:done")
+
+            async def pw_factory():
+                return type(
+                    "PW",
+                    (),
+                    {
+                        "chromium": type(
+                            "C",
+                            (),
+                            {
+                                "connect_over_cdp": staticmethod(
+                                    lambda *a, **kw: asyncio.sleep(0, result=TrackedBrowser())
+                                )
+                            },
+                        )(),
+                        "stop": staticmethod(lambda: asyncio.sleep(0)),
+                    },
+                )()
+
+            eng = CloakBrowserEngine(
+                transport=_cloak_http_ok(),
+                playwright_factory=pw_factory,
+                cleanup_grace=cleanup_grace,
+            )
+            return eng, events
+
+        # Case 1: First-time cancel arrives DURING _cleanup() after fetch succeeded ->
+        # must finish closing remote context/browser, release slot, AND raise CancelledError!
+        in_ctx_close = asyncio.Event()
+        release_ctx_close = asyncio.Event()
+
+        async def slow_ctx_close():
+            in_ctx_close.set()
+            await release_ctx_close.wait()
+
+        eng1, ev1 = build_engine(context_close_impl=slow_ctx_close, cleanup_grace=2.0)
+        try:
+            task1 = asyncio.create_task(eng1.fetch(req, cfg))
+            await asyncio.wait_for(in_ctx_close.wait(), timeout=2.0)
+            assert eng1._active == 1  # Slot MUST remain held while cleanup runs
+            task1.cancel()
+            await asyncio.sleep(0.03)
+            assert eng1._active == 1  # Still held until shielded cleanup finishes
+            release_ctx_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task1, timeout=2.0)
+            assert task1.cancelled()
+            assert "context.close:done" in ev1 and "browser.close:done" in ev1
+            assert eng1._active == 0
+        finally:
+            await eng1.aclose()
+
+        # Case 2: Repeated cancellations during _cleanup() ->
+        # shielded cleanup still finishes, slot released, CancelledError propagated!
+        in_ctx2 = asyncio.Event()
+
+        async def slow_ctx2():
+            in_ctx2.set()
+            await asyncio.sleep(0.12)
+
+        eng2, ev2 = build_engine(context_close_impl=slow_ctx2, cleanup_grace=2.0)
+        try:
+            task2 = asyncio.create_task(eng2.fetch(req, cfg))
+            await asyncio.wait_for(in_ctx2.wait(), timeout=2.0)
+            for _ in range(3):
+                task2.cancel()
+                await asyncio.sleep(0.02)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task2, timeout=2.0)
+            assert task2.cancelled()
+            assert "context.close:done" in ev2 and "browser.close:done" in ev2
+            assert eng2._active == 0
+        finally:
+            await eng2.aclose()
+
+        # Case 3: Cleanup step failures (cdp.detach & page.close raise) ->
+        # context.close & browser.close STILL run, slot released, primary result intact!
+        async def boom_detach():
+            raise RuntimeError("detach broken")
+
+        async def boom_page_close():
+            raise OSError("page close broken")
+
+        eng3, ev3 = build_engine(cdp_detach_impl=boom_detach, page_close_impl=boom_page_close)
+        try:
+            res3 = await eng3.fetch(req, cfg)
+            assert res3.status_code == 200
+            assert "context.close:done" in ev3 and "browser.close:done" in ev3
+            assert eng3._active == 0
+        finally:
+            await eng3.aclose()
+
+        # Case 4: Early cleanup step hangs -> per-step budget moves on so context/browser
+        # still close within grace, no hang, and slot released!
+        async def hang_forever():
+            await asyncio.Event().wait()
+
+        eng4, ev4 = build_engine(page_close_impl=hang_forever, cleanup_grace=0.35)
+        try:
+            t0 = time.monotonic()
+            res4 = await eng4.fetch(req, cfg)
+            elapsed = time.monotonic() - t0
+            assert res4.status_code == 200
+            assert elapsed < 1.0, f"Cleanup hang exceeded grace: {elapsed:.2f}s"
+            assert "context.close:done" in ev4 and "browser.close:done" in ev4
+            assert eng4._active == 0
+        finally:
+            await eng4.aclose()
+
+        # Case 5: Cleanup timeout + caller cancellation during hang ->
+        # exits bounded, slot released, CancelledError propagated!
+        in_hang5 = asyncio.Event()
+
+        async def hang_ctx5():
+            in_hang5.set()
+            await asyncio.Event().wait()
+
+        eng5, _ = build_engine(context_close_impl=hang_ctx5, cleanup_grace=0.25)
+        try:
+            t0 = time.monotonic()
+            task5 = asyncio.create_task(eng5.fetch(req, cfg))
+            await asyncio.wait_for(in_hang5.wait(), timeout=2.0)
+            task5.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task5, timeout=2.0)
+            assert task5.cancelled()
+            assert time.monotonic() - t0 < 1.0
+            assert eng5._active == 0
+        finally:
+            await eng5.aclose()
+
+        # Case 6: First-time cancel during check() browser.close() cleanup ->
+        # browser.close completes and check() raises CancelledError!
+        in_chk = asyncio.Event()
+        rel_chk = asyncio.Event()
+
+        async def slow_browser_close():
+            in_chk.set()
+            await rel_chk.wait()
+
+        eng6, ev6 = build_engine(browser_close_impl=slow_browser_close, cleanup_grace=2.0)
+        try:
+            task6 = asyncio.create_task(eng6.check(cfg))
+            await asyncio.wait_for(in_chk.wait(), timeout=2.0)
+            task6.cancel()
+            await asyncio.sleep(0.03)
+            rel_chk.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task6, timeout=2.0)
+            assert task6.cancelled()
+            assert "browser.close:done" in ev6
+        finally:
+            await eng6.aclose()
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# H08: Oversize detection race between goto() completion and response.body()
+# ---------------------------------------------------------------------------
+
+
+def test_h08_oversize_race_between_goto_and_response_body():
+    async def scenario():
+        cfg = {
+            "cdp_url": "http://cloak.example.test:9222",
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        req = FetchRequest(
+            url="https://rss.nodeseek.com/",
+            expected_format="rss",
+            website_id="nodeseek",
+            accept="application/rss+xml",
+            max_bytes=1024,
+        )
+
+        # Case 1: goto() resolves BEFORE slow chunked DataReceived crosses max_bytes;
+        # response.body() is waiting when DataReceived pushes total over max_bytes ->
+        # must abort response.body() immediately with response_too_large!
+        body_cancelled = asyncio.Event()
+
+        class StreamingResponse:
+            url = "https://rss.nodeseek.com/"
+            status = 200
+            headers = {"content-type": "application/rss+xml"}
+
+            def __init__(self, cdp):
+                self._cdp = cdp
+
+            async def all_headers(self):
+                return dict(self.headers)
+
+            async def body(self):
+                # Simulate streaming chunk arriving while response.body() waits for loadingFinished
+                await asyncio.sleep(0.03)
+                self._cdp.emit(
+                    "Network.dataReceived",
+                    {"requestId": "doc-1", "dataLength": 2048, "encodedDataLength": 0},
+                )
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    body_cancelled.set()
+                    raise
+                return b"never"
+
+        class StreamingPage:
+            def __init__(self, cdp):
+                self._cdp = cdp
+
+            async def goto(self, url, **kwargs):
+                self._cdp.emit(
+                    "Network.responseReceived",
+                    {"requestId": "doc-1", "type": "Document", "response": {"headers": {}}},
+                )
+                self._cdp.emit(
+                    "Network.dataReceived",
+                    {"requestId": "doc-1", "dataLength": 512, "encodedDataLength": 0},
+                )
+                return StreamingResponse(self._cdp)
+
+            async def close(self):
+                pass
+
+        class StreamingContext:
+            def __init__(self):
+                self.cdp = FakeCdpSession()
+
+            async def route(self, pattern, handler):
+                pass
+
+            async def new_page(self):
+                return StreamingPage(self.cdp)
+
+            async def new_cdp_session(self, page):
+                return self.cdp
+
+            async def close(self):
+                pass
+
+        class StreamingBrowser:
+            async def new_context(self, **kwargs):
+                return StreamingContext()
+
+            async def close(self):
+                pass
+
+        async def pw_stream():
+            return type(
+                "PW",
+                (),
+                {
+                    "chromium": type(
+                        "C",
+                        (),
+                        {
+                            "connect_over_cdp": staticmethod(
+                                lambda *a, **kw: asyncio.sleep(0, result=StreamingBrowser())
+                            )
+                        },
+                    )(),
+                    "stop": staticmethod(lambda: asyncio.sleep(0)),
+                },
+            )()
+
+        eng = CloakBrowserEngine(transport=_cloak_http_ok(), playwright_factory=pw_stream)
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(SourceFailure) as exc:
+                await eng.fetch(req, cfg)
+            assert exc.value.code == "response_too_large"
+            assert time.monotonic() - t0 < 1.5
+            assert body_cancelled.is_set()
+            assert eng._active == 0
+        finally:
+            await eng.aclose()
+
+        # Case 2: Chromium maxResourceBufferSize evicts oversized payload before body() reads ->
+        # classified cleanly as response_too_large (not cdp_connect_failed)!
+        class EvictedResponse:
+            url = "https://rss.nodeseek.com/"
+            status = 200
+            headers = {"content-type": "application/rss+xml"}
+
+            async def all_headers(self):
+                return dict(self.headers)
+
+            async def body(self):
+                raise RuntimeError("Protocol error (Network.getResponseBody): Resource was evicted")
+
+        class EvictedPage:
+            async def goto(self, url, **kwargs):
+                return EvictedResponse()
+
+            async def close(self):
+                pass
+
+        class EvictedContext:
+            def __init__(self):
+                self.cdp = FakeCdpSession()
+
+            async def route(self, pattern, handler):
+                pass
+
+            async def new_page(self):
+                return EvictedPage()
+
+            async def new_cdp_session(self, page):
+                return self.cdp
+
+            async def close(self):
+                pass
+
+        class EvictedBrowser:
+            async def new_context(self, **kwargs):
+                return EvictedContext()
+
+            async def close(self):
+                pass
+
+        async def pw_evicted():
+            return type(
+                "PW",
+                (),
+                {
+                    "chromium": type(
+                        "C",
+                        (),
+                        {
+                            "connect_over_cdp": staticmethod(
+                                lambda *a, **kw: asyncio.sleep(0, result=EvictedBrowser())
+                            )
+                        },
+                    )(),
+                    "stop": staticmethod(lambda: asyncio.sleep(0)),
+                },
+            )()
+
+        eng2 = CloakBrowserEngine(transport=_cloak_http_ok(), playwright_factory=pw_evicted)
+        try:
+            with pytest.raises(SourceFailure) as exc2:
+                await eng2.fetch(req, cfg)
+            assert exc2.value.code == "response_too_large"
+            assert eng2._active == 0
+        finally:
+            await eng2.aclose()
+
+    asyncio.run(scenario())

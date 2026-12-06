@@ -1,0 +1,721 @@
+"""Real Playwright Async API + real headless Chromium CDP integration tests (H06-H08).
+
+Uses local loopback synthetic HTTP fixtures and a locally launched headless Chromium CDP process.
+Never contacts external websites or real third-party services.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import glob
+import gzip
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import suppress
+from pathlib import Path
+
+import httpx
+import pytest
+from seekbell.collectors.base import FetchRequest
+from seekbell.collectors.cloakbrowser_engine import CloakBrowserEngine
+from seekbell.collectors.rss import parse_rss
+from seekbell.domain.errors import SourceFailure
+
+from tests.rss_samples import rss
+
+
+@pytest.fixture(autouse=True)
+def forbid_external_network(monkeypatch):
+    """Allow strictly loopback for local Chromium CDP & test servers; still block external hosts."""
+    original_connect = socket.socket.connect
+
+    def guarded_connect(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            host = address[0] if isinstance(address, tuple) and address else ""
+            if host not in ("127.0.0.1", "::1", "localhost"):
+                raise AssertionError(
+                    f"Real CDP tests may only connect to loopback, not external host {host!r}"
+                )
+        return original_connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+
+
+def _find_chromium_binary() -> str | None:
+    env_bin = os.environ.get("SEEKBELL_REAL_CHROMIUM_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+
+    candidates: list[str] = []
+    cache_roots = [
+        Path.home() / ".cache" / "ms-playwright",
+        Path("/ms-playwright"),
+    ]
+    pw_browsers = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if pw_browsers:
+        cache_roots.insert(0, Path(pw_browsers))
+
+    for root in cache_roots:
+        if not root.exists():
+            continue
+        for pattern in (
+            "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+            "chromium-*/chrome-linux*/chrome",
+        ):
+            candidates.extend(sorted(glob.glob(str(root / pattern)), reverse=True))
+
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+
+    for path in candidates:
+        if Path(path).is_file() and os.access(path, os.X_OK):
+            return path
+    return None
+
+
+def _ensure_playwright_node_driver_usable(monkeypatch: pytest.MonkeyPatch | None = None) -> None:
+    """Fallback to system `node` if bundled driver node lacks libatomic.so.1 on dev host."""
+    if os.environ.get("PLAYWRIGHT_NODEJS_PATH"):
+        return
+    try:
+        import playwright
+
+        bundled = Path(playwright.__file__).resolve().parent / "driver" / "node"
+        if bundled.is_file():
+            probe = subprocess.run(
+                [str(bundled), "--version"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            if probe.returncode == 0:
+                return
+    except Exception:
+        return
+    sys_node = shutil.which("node")
+    if sys_node:
+        if monkeypatch is not None:
+            monkeypatch.setenv("PLAYWRIGHT_NODEJS_PATH", sys_node)
+        else:
+            os.environ["PLAYWRIGHT_NODEJS_PATH"] = sys_node
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class _LocalChromiumCDP:
+    """Manages a local headless Chromium process with CDP enabled on 127.0.0.1."""
+
+    def __init__(self, binary: str, port: int | None = None):
+        self.binary = binary
+        self.port = port or _free_port()
+        self.proc: subprocess.Popen | None = None
+        self._profile_dir: tempfile.TemporaryDirectory | None = None
+
+    @property
+    def cdp_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    async def start(self) -> None:
+        self._profile_dir = tempfile.TemporaryDirectory(prefix="seekbell-cdp-")
+        self.proc = subprocess.Popen(
+            [
+                self.binary,
+                f"--remote-debugging-port={self.port}",
+                "--remote-debugging-address=127.0.0.1",
+                f"--user-data-dir={self._profile_dir.name}",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--disable-dev-shm-usage",
+                "--disable-background-networking",
+                "--disable-sync",
+                "--metrics-recording-only",
+                "about:blank",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 15.0
+        async with httpx.AsyncClient(trust_env=False) as client:
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
+                try:
+                    resp = await client.get(f"{self.cdp_url}/json/version", timeout=0.5)
+                    if resp.status_code == 200 and resp.json().get("webSocketDebuggerUrl"):
+                        return
+                except Exception:
+                    await asyncio.sleep(0.1)
+        raise RuntimeError("Timed out waiting for local Chromium CDP /json/version")
+
+    async def page_targets(self) -> list[dict]:
+        async with httpx.AsyncClient(trust_env=False) as client:
+            resp = await client.get(f"{self.cdp_url}/json/list", timeout=2.0)
+            resp.raise_for_status()
+            return [t for t in resp.json() if t.get("type") == "page"]
+
+    def kill(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+            with suppress(Exception):
+                self.proc.wait(timeout=5)
+
+    def stop(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                with suppress(Exception):
+                    self.proc.wait(timeout=5)
+        self.proc = None
+        if self._profile_dir is not None:
+            with suppress(Exception):
+                self._profile_dir.cleanup()
+            self._profile_dir = None
+
+
+class _LocalTestHttpServer:
+    """Authorized local synthetic HTTP server for real Chromium CDP tests."""
+
+    def __init__(self, *, forbidden_port: int = 0):
+        self.forbidden_port = forbidden_port
+        self.requests: list[str] = []
+        self.chunked_chunks_sent: int = 0
+        self.chunked_disconnected_early: bool = False
+        self.slow_started = asyncio.Event()
+        self.server: asyncio.AbstractServer | None = None
+        self.port: int = 0
+
+    async def start(self) -> None:
+        self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = int(self.server.sockets[0].getsockname()[1])
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            await self.server.wait_closed()
+            self.server = None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.read(8192), timeout=2.0)
+            if not raw:
+                return
+            first = raw.splitlines()[0].decode("latin1", errors="ignore")
+            parts = first.split(" ")
+            path = parts[1] if len(parts) > 1 else "/"
+            self.requests.append(path)
+
+            if path == "/rss.xml":
+                body = rss(
+                    [
+                        {
+                            "id": 9901,
+                            "title": "Real CDP RSS Entry",
+                            "author": "alice",
+                            "category": "tech",
+                            "summary": "Verified over live Chromium CDP",
+                        }
+                    ]
+                )
+                await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+            elif path == "/hotlist.json":
+                body = json.dumps(
+                    {
+                        "updated_at": 1700000000,
+                        "items": [{"id": "h1", "title": "Real CDP Hotlist", "rank": 1}],
+                    }
+                ).encode()
+                await self._send_fixed(writer, 200, "application/json; charset=utf-8", body)
+            elif path == "/dynamic-security":
+                html = (
+                    "<!doctype html><html><head><title>Dynamic</title>"
+                    '<script src="/allowed.js"></script>'
+                    "</head><body>"
+                    '<img src="/blocked.png" alt="blocked">'
+                    "<script>"
+                    "try { window.open('/popup-child', '_blank'); } catch (e) {}"
+                    f"fetch('http://127.0.0.1:{self.forbidden_port}/forbidden').catch(() => {{}});"
+                    "</script>"
+                    "<p>Dynamic content</p></body></html>"
+                ).encode()
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/allowed.js":
+                await self._send_fixed(
+                    writer, 200, "application/javascript", b"window.__allowed = true;"
+                )
+            elif path == "/popup-child":
+                await self._send_fixed(
+                    writer, 200, "text/html; charset=utf-8", b"<html><body>popup</body></html>"
+                )
+            elif path == "/blocked.png":
+                await self._send_fixed(writer, 200, "image/png", b"\x89PNG\r\n\x1a\n")
+            elif path == "/redirect-to-forbidden":
+                resp = (
+                    b"HTTP/1.1 302 Found\r\n"
+                    + f"Location: http://127.0.0.1:{self.forbidden_port}/secret\r\n".encode()
+                    + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif path == "/near-limit.xml":
+                prefix = (
+                    b'<?xml version="1.0"?><rss version="2.0"><channel>'
+                    b"<title>N</title><item><title>OK</title><description>"
+                )
+                suffix = b"</description></item></channel></rss>"
+                pad = (128 * 1024) - len(prefix) - len(suffix)
+                body = prefix + (b"A" * pad) + suffix
+                await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+            elif path == "/oversize-cl.xml":
+                body = b'<?xml version="1.0"?><rss>' + (b"X" * (200 * 1024)) + b"</rss>"
+                await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+            elif path == "/oversize-chunked.xml":
+                self.chunked_chunks_sent = 0
+                self.chunked_disconnected_early = False
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/rss+xml; charset=utf-8\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                await writer.drain()
+                chunk = b"<item>" + (b"C" * (16 * 1024)) + b"</item>"
+                for idx in range(20):
+                    try:
+                        writer.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                        await writer.drain()
+                        self.chunked_chunks_sent = idx + 1
+                        await asyncio.sleep(0.025)
+                    except (ConnectionResetError, BrokenPipeError, OSError):
+                        self.chunked_disconnected_early = True
+                        return
+                with suppress(OSError):
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
+            elif path == "/oversize-gzip.xml":
+                raw_xml = b'<?xml version="1.0"?><rss>' + (b"G" * (256 * 1024)) + b"</rss>"
+                gz = gzip.compress(raw_xml)
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/rss+xml; charset=utf-8\r\n"
+                    b"Content-Encoding: gzip\r\n"
+                    + f"Content-Length: {len(gz)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + gz
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif path == "/slow-cancel.xml":
+                self.slow_started.set()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/rss+xml; charset=utf-8\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                await writer.drain()
+                chunk = b'<?xml version="1.0"?><rss><channel>'
+                writer.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                await writer.drain()
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                    try:
+                        writer.write(b"1\r\n \r\n")
+                        await writer.drain()
+                    except OSError:
+                        return
+            else:
+                await self._send_fixed(writer, 404, "text/plain", b"not found")
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            with suppress(Exception):
+                await writer.wait_closed()
+
+    @staticmethod
+    async def _send_fixed(
+        writer: asyncio.StreamWriter, status: int, content_type: str, body: bytes
+    ) -> None:
+        resp = (
+            f"HTTP/1.1 {status} OK\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + body
+        writer.write(resp)
+        await writer.drain()
+
+
+def _require_chromium_binary() -> str:
+    binary = _find_chromium_binary()
+    if binary:
+        return binary
+    if os.environ.get("SEEKBELL_REQUIRE_REAL_BROWSER") == "1":
+        pytest.fail(
+            "SEEKBELL_REQUIRE_REAL_BROWSER=1 is set, but no local Chromium binary was found!"
+        )
+    pytest.skip("No local Chromium binary found (set SEEKBELL_REQUIRE_REAL_BROWSER=1 to enforce)")
+
+
+async def _wait_for_target_baseline(cdp: _LocalChromiumCDP, baseline: int) -> list[dict]:
+    deadline = time.monotonic() + 3.0
+    targets = await cdp.page_targets()
+    while len(targets) > baseline and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+        targets = await cdp.page_targets()
+    return targets
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_rss_json_and_engine_check(monkeypatch):
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        srv = _LocalTestHttpServer()
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Real CDP engine check returns live Chromium version and Playwright version
+            chk = await eng.check(cfg)
+            assert chk.status == "ok"
+            assert chk.browser_version and "Chrome" in chk.browser_version
+            assert chk.client_version
+
+            # 2. Normal synthetic RSS fetch + parse via existing RSS parser
+            rss_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/rss.xml",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert rss_res.status_code == 200
+            feed = parse_rss(rss_res.body)
+            assert len(feed.entries) == 1
+            assert feed.entries[0].title == "Real CDP RSS Entry"
+            assert feed.entries[0].author == "alice"
+
+            # 3. Normal synthetic JSON hotlist fetch
+            json_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/hotlist.json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert json_res.status_code == 200
+            payload = json.loads(json_res.body.decode("utf-8"))
+            assert payload["items"][0]["title"] == "Real CDP Hotlist"
+
+            # 4. Zero leaked browser pages/contexts, slot released, remote Chromium still alive
+            assert eng._active == 0
+            assert cdp.proc is not None and cdp.proc.poll() is None
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_dynamic_page_popups_subresources_and_redirects(monkeypatch):
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        forbidden = _LocalTestHttpServer()
+        await forbidden.start()
+        srv = _LocalTestHttpServer(forbidden_port=forbidden.port)
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        prod_eng = CloakBrowserEngine(allow_local_targets=False)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Dynamic JS page triggers window.open popup, allowed same-origin script,
+            #    blocked image resource type, and blocked cross-port internal fetch.
+            with pytest.raises(SourceFailure) as exc:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/dynamic-security",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            # Primary page stayed alive and reached HTML validation (NOT cdp_connect_failed!)
+            assert exc.value.code == "unexpected_content_type"
+            assert "/allowed.js" in srv.requests
+            assert "/blocked.png" not in srv.requests
+            assert forbidden.requests == []
+            assert eng._active == 0
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
+
+            # 2. Server-side 302 redirect to forbidden local port is intercepted & never reached
+            with pytest.raises(SourceFailure) as redir_exc:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/redirect-to-forbidden",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert redir_exc.value.code == "http_302"
+            assert forbidden.requests == []
+            assert eng._active == 0
+
+            # 3. Default production engine (allow_local_targets=False) blocks local target entirely
+            srv.requests.clear()
+            with pytest.raises(SourceFailure):
+                await prod_eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/rss.xml",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert srv.requests == []
+            assert prod_eng._active == 0
+        finally:
+            await prod_eng.aclose()
+            await eng.aclose()
+            await srv.stop()
+            await forbidden.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_oversize_chunked_gzip_and_cancel_boundaries(monkeypatch):
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        srv = _LocalTestHttpServer()
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        limit = 128 * 1024
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Exact limit (128 KiB) succeeds cleanly
+            ok = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/near-limit.xml",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                    max_bytes=limit,
+                ),
+                cfg,
+            )
+            assert len(ok.body) == limit
+            assert eng._active == 0
+
+            # 2. Oversize Content-Length -> rejected as response_too_large
+            with pytest.raises(SourceFailure) as exc_cl:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/oversize-cl.xml",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=limit,
+                    ),
+                    cfg,
+                )
+            assert exc_cl.value.code == "response_too_large"
+            assert eng._active == 0
+
+            # 3. Oversize chunked response (no Content-Length) -> rejected & aborted early!
+            with pytest.raises(SourceFailure) as exc_chunked:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/oversize-chunked.xml",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=limit,
+                    ),
+                    cfg,
+                )
+            assert exc_chunked.value.code == "response_too_large"
+            assert srv.chunked_chunks_sent < 20, (
+                f"Expected early abort before all 20 chunks, sent={srv.chunked_chunks_sent}"
+            )
+            assert eng._active == 0
+
+            # 4. Oversize gzip response (wire size tiny, uncompressed 256 KiB > 128 KiB) -> rejected
+            with pytest.raises(SourceFailure) as exc_gz:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/oversize-gzip.xml",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=limit,
+                    ),
+                    cfg,
+                )
+            assert exc_gz.value.code == "response_too_large"
+            assert eng._active == 0
+
+            # 5. Mid-stream cancel on slow chunked response -> CancelledError, cleanup & recovery
+            srv.slow_started.clear()
+            cancel_task = asyncio.create_task(
+                eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/slow-cancel.xml",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=limit,
+                    ),
+                    cfg,
+                )
+            )
+            await asyncio.wait_for(srv.slow_started.wait(), timeout=5.0)
+            await asyncio.sleep(0.08)
+            cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(cancel_task, timeout=5.0)
+            assert cancel_task.cancelled()
+            assert eng._active == 0
+
+            # Verify zero leaked tabs and engine remains immediately healthy for next fetch
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
+            recovered = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/rss.xml",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert recovered.status_code == 200
+            assert b"Real CDP RSS Entry" in recovered.body
+            assert eng._active == 0
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_external_service_crash_and_recovery(monkeypatch):
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        port = _free_port()
+        cdp = _LocalChromiumCDP(binary, port=port)
+        srv = _LocalTestHttpServer()
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 5,
+            "fetch_timeout": 15,
+            "max_concurrency": 1,
+        }
+        req = FetchRequest(
+            url=f"{srv.base_url}/rss.xml",
+            expected_format="rss",
+            website_id="nodeseek",
+            accept="application/rss+xml",
+        )
+        try:
+            # 1. Baseline fetch succeeds
+            res1 = await eng.fetch(req, cfg)
+            assert res1.status_code == 200
+            assert eng._active == 0
+
+            # 2. Abruptly kill external Chromium service -> cleanly classified as engine_unreachable
+            cdp.kill()
+            with pytest.raises(SourceFailure) as exc_down:
+                await eng.fetch(req, cfg)
+            assert exc_down.value.code == "engine_unreachable"
+            assert eng._active == 0
+
+            # 3. Restart fresh external Chromium on same port -> automatic recovery!
+            cdp = _LocalChromiumCDP(binary, port=port)
+            await cdp.start()
+            res2 = await eng.fetch(req, cfg)
+            assert res2.status_code == 200
+            assert b"Real CDP RSS Entry" in res2.body
+            assert eng._active == 0
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())

@@ -11,7 +11,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -184,31 +184,78 @@ async def _default_playwright_start():
 
 
 async def _await_shielded(task: asyncio.Task, max_wait: float) -> bool:
-    """Wait for `task` to finish (up to `max_wait`), even if caller receives CancelledError.
+    """Wait for `task` to finish (up to `max_wait`), absorbing CancelledError so teardown completes.
 
-    Returns True if caller was cancelled while waiting.
+    Returns True if the caller was cancelled (once or repeatedly) while waiting. Callers MUST
+    re-raise asyncio.CancelledError once their own critical teardown (e.g. slot release) finishes.
     """
     cancelled = False
     end = time.monotonic() + max(0.05, max_wait)
+
+    async def _drain_after_cancel() -> None:
+        nonlocal cancelled
+        drain_end = time.monotonic() + 0.2
+        while not task.done():
+            drain_left = drain_end - time.monotonic()
+            if drain_left <= 0:
+                break
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=drain_left)
+            except asyncio.CancelledError:
+                cancelled = True
+            except (TimeoutError, Exception):
+                break
+
     while not task.done():
         left = end - time.monotonic()
         if left <= 0:
             task.cancel()
-            with suppress(BaseException):
-                await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+            await _drain_after_cancel()
             break
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=left)
         except TimeoutError:
             task.cancel()
-            with suppress(BaseException):
-                await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+            await _drain_after_cancel()
             break
         except asyncio.CancelledError:
             cancelled = True
         except Exception:
             break
+
+    if task.done():
+        if not task.cancelled():
+            with suppress(Exception):
+                task.exception()
+    else:
+
+        def _consume_later(done_task: asyncio.Task) -> None:
+            if not done_task.cancelled():
+                with suppress(Exception):
+                    done_task.exception()
+
+        task.add_done_callback(_consume_later)
     return cancelled
+
+
+async def _reap_tasks(tasks: tuple[asyncio.Task, ...], max_wait: float) -> bool:
+    """Cancel and reap any still-pending child tasks while preserving caller cancellation."""
+    pending_children = [t for t in tasks if not t.done()]
+    for child in pending_children:
+        child.cancel()
+    reap_cancelled = False
+    if pending_children:
+
+        async def _reap_pending() -> None:
+            await asyncio.gather(*pending_children, return_exceptions=True)
+
+        reap = asyncio.create_task(_reap_pending())
+        reap_cancelled = await _await_shielded(reap, max_wait)
+    for child in tasks:
+        if child.done() and not child.cancelled():
+            with suppress(Exception):
+                child.exception()
+    return reap_cancelled
 
 
 class CloakBrowserEngine(CollectionEngine):
@@ -510,6 +557,8 @@ class CloakBrowserEngine(CollectionEngine):
         target_port = target.port or (443 if target.scheme == "https" else 80)
         current_port = current.port or (443 if current.scheme == "https" else 80)
         if is_nav:
+            if not self._allow_local_targets and _is_private_or_local_host(current_host):
+                return False
             return (
                 current.scheme == target.scheme
                 and current_host == target_host
@@ -517,16 +566,18 @@ class CloakBrowserEngine(CollectionEngine):
             )
         if res_type not in ALLOWED_SUBRESOURCE_TYPES:
             return False
-        if not self._allow_local_targets and _is_private_or_local_host(current_host):
-            return False
         if (
             self._allow_local_targets
             and current_host == target_host
             and current_port == target_port
         ):
             return True
+        if _is_private_or_local_host(current_host):
+            return False
         if current_host in CHALLENGE_SUBRESOURCE_HOSTS and current_port == 443:
             return True
+        if _is_private_or_local_host(target_host):
+            return False
         base = _base_domain(target_host)
         return current_host in (target_host, base) or current_host.endswith("." + base)
 
@@ -575,18 +626,6 @@ class CloakBrowserEngine(CollectionEngine):
                     ignore_https_errors=False,
                     service_workers="block",
                 )
-                if hasattr(context, "on"):
-
-                    def _on_popup(popup_page):
-                        async def _close_popup():
-                            with suppress(Exception):
-                                await popup_page.close()
-
-                        t = asyncio.create_task(_close_popup())
-                        popup_tasks.add(t)
-                        t.add_done_callback(popup_tasks.discard)
-
-                    context.on("page", _on_popup)
 
                 async def handle_route(route):
                     req = route.request
@@ -607,6 +646,35 @@ class CloakBrowserEngine(CollectionEngine):
                 page = await context.new_page()
                 if not hasattr(context, "route") and hasattr(page, "route"):
                     await page.route("**/*", handle_route)
+
+                # Attach popup guard AFTER creating `page` and guard explicit ownership so
+                # Playwright's own `context.on("page")` emission for `new_page()` never closes
+                # the primary collection page.
+                closed_extras: set[int] = set()
+
+                def _close_extra_page(extra_page):
+                    if extra_page is None or extra_page is page:
+                        return
+                    key = id(extra_page)
+                    if key in closed_extras:
+                        return
+                    closed_extras.add(key)
+
+                    async def _close_popup():
+                        with suppress(Exception):
+                            await extra_page.close()
+
+                    t = asyncio.create_task(_close_popup())
+                    popup_tasks.add(t)
+                    t.add_done_callback(popup_tasks.discard)
+
+                if hasattr(context, "on"):
+                    context.on("page", _close_extra_page)
+                if hasattr(page, "on"):
+                    page.on("popup", _close_extra_page)
+                for existing in list(getattr(context, "pages", ()) or ()):
+                    if existing is not page:
+                        _close_extra_page(existing)
             except SourceFailure:
                 raise
             except asyncio.CancelledError:
@@ -620,7 +688,8 @@ class CloakBrowserEngine(CollectionEngine):
                     page_started=page_started,
                 ) from None
 
-            # Enforce max_bytes and redirect host safety via CDP events before body() reads memory.
+            # Best-effort early abort on redirect/oversize via CDP Network events & buffer caps;
+            # authoritative size enforcement also runs after response.body().
             oversize = asyncio.Event()
             unsafe_redirect = asyncio.Event()
             doc_request_id: list[str | None] = [None]
@@ -629,7 +698,30 @@ class CloakBrowserEngine(CollectionEngine):
             if hasattr(context, "new_cdp_session"):
                 try:
                     cdp = await context.new_cdp_session(page)
-                    await cdp.send("Network.enable")
+                    try:
+                        await cdp.send(
+                            "Network.enable",
+                            {
+                                "maxResourceBufferSize": request.max_bytes + 65536,
+                                "maxTotalBufferSize": max(
+                                    request.max_bytes * 2, request.max_bytes + 262144
+                                ),
+                            },
+                        )
+                    except TypeError:
+                        await cdp.send("Network.enable")
+                    with suppress(TypeError):
+                        await cdp.send(
+                            "Fetch.enable",
+                            {
+                                "patterns": [
+                                    {
+                                        "resourceType": "Document",
+                                        "requestStage": "Response",
+                                    }
+                                ]
+                            },
+                        )
                 except SourceFailure:
                     raise
                 except asyncio.CancelledError:
@@ -643,20 +735,72 @@ class CloakBrowserEngine(CollectionEngine):
                         page_started=page_started,
                     ) from None
 
+                def on_fetch_paused(params):
+                    req_id = params.get("requestId")
+                    if not req_id:
+                        return
+                    status_code = int(params.get("responseStatusCode") or 0)
+                    resp_headers = {
+                        str(h.get("name", "")).lower(): str(h.get("value", ""))
+                        for h in (params.get("responseHeaders") or ())
+                        if isinstance(h, Mapping)
+                    }
+                    fail_reason: str | None = None
+                    if 300 <= status_code < 400:
+                        location = resp_headers.get("location")
+                        if location:
+                            origin_url = (params.get("request") or {}).get("url") or request.url
+                            next_url = urljoin(origin_url, location)
+                            if not self._route_allowed(
+                                request.url, next_url, is_nav=True, res_type="document"
+                            ):
+                                unsafe_redirect.set()
+                                fail_reason = "BlockedByClient"
+                    if fail_reason is None and "content-length" in resp_headers:
+                        try:
+                            if int(resp_headers["content-length"]) > request.max_bytes:
+                                oversize.set()
+                                fail_reason = "BlockedByClient"
+                        except (TypeError, ValueError):
+                            pass
+
+                    async def _resume_fetch():
+                        with suppress(Exception):
+                            if fail_reason is not None:
+                                await cdp.send(
+                                    "Fetch.failRequest",
+                                    {"requestId": req_id, "errorReason": fail_reason},
+                                )
+                            else:
+                                await cdp.send("Fetch.continueResponse", {"requestId": req_id})
+
+                    t = asyncio.create_task(_resume_fetch())
+                    popup_tasks.add(t)
+                    t.add_done_callback(popup_tasks.discard)
+
                 def on_request_will_be_sent(params):
                     if params.get("type") != "Document":
                         return
+                    req_id = params.get("requestId")
                     if params.get("redirectResponse"):
                         target_hop = (params.get("request") or {}).get("url") or ""
                         if not self._route_allowed(
                             request.url, target_hop, is_nav=True, res_type="document"
                         ):
                             unsafe_redirect.set()
+                        if doc_request_id[0] is None or req_id == doc_request_id[0]:
+                            doc_request_id[0] = req_id
+                            received_bytes[0] = 0
+                    elif doc_request_id[0] is None:
+                        doc_request_id[0] = req_id
 
                 def on_response_received(params):
-                    if params.get("type") != "Document":
+                    req_id = params.get("requestId")
+                    if params.get("type") != "Document" and (
+                        doc_request_id[0] is None or req_id != doc_request_id[0]
+                    ):
                         return
-                    doc_request_id[0] = params.get("requestId")
+                    doc_request_id[0] = req_id
                     headers = params.get("response", {}).get("headers") or {}
                     for key, value in headers.items():
                         if str(key).lower() == "content-length":
@@ -680,9 +824,23 @@ class CloakBrowserEngine(CollectionEngine):
                     if received_bytes[0] > request.max_bytes:
                         oversize.set()
 
+                def on_loading_finished(params):
+                    if (
+                        doc_request_id[0] is not None
+                        and params.get("requestId") != doc_request_id[0]
+                    ):
+                        return
+                    # CDP loadingFinished.encodedDataLength includes HTTP response headers, so
+                    # allow 64 KiB header headroom here while dataReceived/body() enforce exact
+                    # request.max_bytes.
+                    if int(params.get("encodedDataLength") or 0) > request.max_bytes + 65536:
+                        oversize.set()
+
+                cdp.on("Fetch.requestPaused", on_fetch_paused)
                 cdp.on("Network.requestWillBeSent", on_request_will_be_sent)
                 cdp.on("Network.responseReceived", on_response_received)
                 cdp.on("Network.dataReceived", on_data_received)
+                cdp.on("Network.loadingFinished", on_loading_finished)
 
             left = _remaining(deadline)
             if left <= 0:
@@ -717,7 +875,7 @@ class CloakBrowserEngine(CollectionEngine):
                         connect_ms=connect_ms,
                         page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                     )
-                if oversize.is_set():
+                if oversize.is_set() or received_bytes[0] > request.max_bytes:
                     raise SourceFailure(
                         "response_too_large",
                         engine=self.id,
@@ -739,6 +897,22 @@ class CloakBrowserEngine(CollectionEngine):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
+                if unsafe_redirect.is_set():
+                    raise SourceFailure(
+                        "http_302",
+                        engine=self.id,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    ) from None
+                if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                    raise SourceFailure(
+                        "response_too_large",
+                        engine=self.id,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    ) from None
                 raise self._classify_browser_error(
                     error,
                     phase="page",
@@ -747,21 +921,9 @@ class CloakBrowserEngine(CollectionEngine):
                     page_started=page_started,
                 ) from None
             finally:
-                # Guarantee child tasks are cancelled and reaped even on outer CancelledError.
-                pending_children = [t for t in all_tasks if not t.done()]
-                for child in pending_children:
-                    child.cancel()
-                if pending_children:
-
-                    async def _reap_pending() -> None:
-                        await asyncio.gather(*pending_children, return_exceptions=True)
-
-                    reap = asyncio.create_task(_reap_pending())
-                    await _await_shielded(reap, min(1.0, self._cleanup_grace))
-                for child in all_tasks:
-                    if child.done() and not child.cancelled():
-                        with suppress(Exception):
-                            child.exception()
+                # Guarantee child tasks are cancelled/reaped and preserve first-time cancellation.
+                if await _reap_tasks(all_tasks, min(1.0, self._cleanup_grace)):
+                    raise asyncio.CancelledError
 
             if response is None:
                 raise SourceFailure(
@@ -853,7 +1015,11 @@ class CloakBrowserEngine(CollectionEngine):
                 declared = int(headers.get("content-length", "0"))
             except ValueError:
                 declared = 0
-            if declared > request.max_bytes or oversize.is_set():
+            if (
+                declared > request.max_bytes
+                or oversize.is_set()
+                or received_bytes[0] > request.max_bytes
+            ):
                 raise SourceFailure(
                     "response_too_large",
                     engine=self.id,
@@ -873,22 +1039,54 @@ class CloakBrowserEngine(CollectionEngine):
                     connect_ms=connect_ms,
                     page_ms=page_ms,
                 )
+            # Race response.body() against ongoing CDP oversize events so late/chunked
+            # DataReceived frames abort body reading instead of waiting for unbounded buffering.
+            body_task = asyncio.create_task(response.body())
+            oversize_body_task = asyncio.create_task(oversize.wait())
+            body_tasks = (body_task, oversize_body_task)
             try:
-                body = await asyncio.wait_for(response.body(), timeout=max(0.2, left))
+                done, _ = await asyncio.wait(
+                    set(body_tasks),
+                    timeout=max(0.2, left),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                    raise SourceFailure(
+                        "response_too_large",
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    )
+                if body_task not in done:
+                    raise SourceFailure(
+                        "page_load_timeout",
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    )
+                body = body_task.result()
             except SourceFailure:
                 raise
             except asyncio.CancelledError:
                 raise
-            except TimeoutError:
-                raise SourceFailure(
-                    "page_load_timeout",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                    connect_ms=connect_ms,
-                    page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
-                ) from None
             except Exception as error:
+                if (
+                    oversize.is_set()
+                    or received_bytes[0] > request.max_bytes
+                    or "evicted" in str(error).lower()
+                ):
+                    raise SourceFailure(
+                        "response_too_large",
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    ) from None
                 raise self._classify_browser_error(
                     error,
                     phase="page",
@@ -896,6 +1094,9 @@ class CloakBrowserEngine(CollectionEngine):
                     connect_ms=connect_ms,
                     page_started=page_started,
                 ) from None
+            finally:
+                if await _reap_tasks(body_tasks, min(1.0, self._cleanup_grace)):
+                    raise asyncio.CancelledError
 
             page_ms = max(0, int((time.monotonic() - page_started) * 1000))
             total_ms = max(0, int((time.monotonic() - started) * 1000))
@@ -930,11 +1131,16 @@ class CloakBrowserEngine(CollectionEngine):
                 page_ms=page_ms,
             )
         finally:
+            cleanup_cancelled = False
             try:
-                await self._cleanup(cdp, page, context, browser, popup_tasks=popup_tasks)
+                cleanup_cancelled = await self._cleanup(
+                    cdp, page, context, browser, popup_tasks=popup_tasks
+                )
             finally:
                 # Synchronous release guarantees zero slot leaks and always runs AFTER cleanup.
                 self._release_slot()
+            if cleanup_cancelled:
+                raise asyncio.CancelledError
 
     def _validate_body(
         self,
@@ -1002,27 +1208,57 @@ class CloakBrowserEngine(CollectionEngine):
             return unwrapped
         return body
 
-    async def _cleanup(self, cdp, page, context, browser, *, popup_tasks=None) -> None:
-        async def _close_all():
+    async def _cleanup(self, cdp, page, context, browser, *, popup_tasks=None) -> bool:
+        """Close owned browser resources with bounded per-step budgets.
+
+        Returns True if the caller received CancelledError while waiting for cleanup.
+        """
+        grace = max(0.05, self._cleanup_grace)
+        cleanup_end = time.monotonic() + grace
+
+        async def _close_all() -> None:
             if popup_tasks:
-                await asyncio.gather(*list(popup_tasks), return_exceptions=True)
+                pending = [t for t in list(popup_tasks) if not t.done()]
+                if pending:
+                    slice_wait = min(0.3, max(0.05, (cleanup_end - time.monotonic()) * 0.2))
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=slice_wait,
+                        )
+                    for t in pending:
+                        if not t.done():
+                            t.cancel()
+                    with suppress(Exception):
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=0.1,
+                        )
+
+            steps: list[Callable[[], object]] = []
             if cdp is not None:
-                with suppress(Exception):
-                    await cdp.detach()
+                steps.append(cdp.detach)
             if page is not None:
-                with suppress(Exception):
-                    await page.close()
+                steps.append(page.close)
             if context is not None:
-                with suppress(Exception):
-                    await context.close()
+                steps.append(context.close)
             if browser is not None:
                 # Playwright's browser.close() on connect_over_cdp disconnects the CDP client
                 # only; it never shuts down the remote shared browser process.
+                steps.append(browser.close)
+
+            total_steps = len(steps)
+            for idx, closer in enumerate(steps):
+                remaining_steps = total_steps - idx
+                left = max(0.05, cleanup_end - time.monotonic())
+                # Divide remaining budget across remaining steps so a hanging early close
+                # (e.g. cdp.detach or page.close) cannot starve context.close / browser.close.
+                step_budget = left if remaining_steps == 1 else max(0.05, left / remaining_steps)
                 with suppress(Exception):
-                    await browser.close()
+                    await asyncio.wait_for(closer(), timeout=step_budget)
 
         cleanup_task = asyncio.create_task(_close_all())
-        await _await_shielded(cleanup_task, self._cleanup_grace)
+        return await _await_shielded(cleanup_task, grace)
 
     async def check(self, config: Mapping | None) -> EngineCheckResult:
         started = time.monotonic()
@@ -1091,8 +1327,8 @@ class CloakBrowserEngine(CollectionEngine):
                 shared_browser_running=was_running if before_root is not None else None,
             )
         finally:
-            if browser is not None:
-                await self._cleanup(None, None, None, browser)
+            if browser is not None and await self._cleanup(None, None, None, browser):
+                raise asyncio.CancelledError
 
         # Step 3: Re-check GET / to inspect actual applied timezone/locale & idle_timeout.
         after_root = (
