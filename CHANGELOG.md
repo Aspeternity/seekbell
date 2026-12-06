@@ -1,5 +1,48 @@
 # 更新记录
 
+## 0.10.0-rc.1 — 2026-12-07
+
+> **预发布说明（Pre-release）**：本版本为 `v0.10.0` 多采集引擎候选版本，仅发布 `0.10.0-rc.1` 双架构镜像标签，**不更新 `latest` 稳定版标签**。实机验收通过后再发布 `v0.10.0` 正式版并更新 `latest`。
+
+### 新增功能
+
+- **多采集引擎架构（P0）**：保留单容器模块化单体与既有解析、去重、规则匹配及通知链路，新增统一采集引擎抽象层，支持三种采集引擎：
+  - **原生 HTTPX（内置默认）**：始终可用，完整保留 HTTP/2、连接复用、流式 1 MiB 上限、Cloudflare Challenge 识别、`Retry-After` 与网站共享请求预算；升级后所有现有网站与社区热榜默认继续使用 HTTPX。
+  - **外置 CloakBrowser（CDP）**：通过 Playwright Async API 连接用户独立部署的 `cloakserve` 服务；支持 GeoIP 地区参数与共享浏览器状态校验（含实际时区/语言/空闲回收展示）、连接与采集统一超时预算、动态任务并发门禁（默认 1，范围 1–10，新帖/热榜/手动测试共享）及独立临时 `BrowserContext`/`Page` 隔离。
+  - **外置 FlareSolverr**：复用 HTTPX 调用官方 `GET /` 与 `POST /v1` 接口，支持版本检测、同源校验与标准浏览器外壳安全解包。
+- **系统设置新增「采集引擎」分类（`#/settings/collectors`）**：集中管理外置引擎启停、配置参数、实时连接测试及运行环境/服务组件版本检测（HTTPX、Playwright、CloakBrowser/Chromium、FlareSolverr）；禁用被引用的外置引擎时弹出受影响清单二次确认，保留原配置不自动切回 HTTPX，重新启用后自动恢复。
+- **监控网站双引擎选择**：支持为每个内置网站的新帖 RSS 与社区热榜分别选择引擎（热榜支持「跟随新帖采集引擎」或独立引擎）。
+- **运行中心诊断增强**：明确区分当前配置引擎、最近尝试引擎与缓存来源引擎，展示 HTTP 状态码、总耗时/连接耗时/页面耗时与条目数；`StallWatch` 根据当前活跃任务超时动态调整卡住判定阈值。
+
+### 审查加固与修复（H01–H08、M01–M06）
+
+- **全阶段故障隔离**：完整收敛 CloakBrowser 与 FlareSolverr 驱动/通信异常，防止非预期异常击穿 `SourceRunner` 或 `Runtime`。
+- **页面生命周期与浏览器安全边界**：确立主采集页所有权后再绑定弹窗监听，杜绝主采集页被误关；`BrowserContext` 级路由白名单拦截私网/CGNAT/云元数据/单标签主机、混淆数字 IP 及非必要资源类型；通过 CDP `Fetch.enable`（`Response` 阶段）在浏览器跟随 3xx `Location` 前阻断不安全重定向与超限 `Content-Length`。
+- **响应体大小边界与清理取消语义**：覆盖 `page.goto()` 与 `response.body()` 双阶段的超限竞态检测并结合 CDP 缓冲上限与读后权威大小校验；采用同步 waiter 队列消除并发名额释放竞态；清理按步分摊宽限预算并在释放名额后正确传播清理期首次/多次 `CancelledError`。
+- **热榜、竞争与并发一致性**：`browser_busy` 按临时资源竞争延后重试，不计入失败次数或触发故障告警；新帖引擎禁用时 `collection_priority` 不再阻塞独立可用热榜；禁用/重启用保留原有访问退避；连接测试落库二次校验配置 `revision`；优化 GeoIP 判定避免静态时区误报 `active`；修复同步路由调用 `HotlistService.wake()` 的跨线程安全问题。
+
+### 配置方式
+
+- 将外置 `cloakbrowser`（`cloakserve`）或 `flaresolverr` 部署在与 SeekBell 相同的私有 Docker 内网（不暴露公网端口），参考 `docs/COLLECTION_ENGINES.md`。
+- 在 **系统设置 → 采集引擎** 启用外置引擎、测试连接并保存；在 **监控网站** 抽屉中按需为新帖采集与社区热榜选择引擎。
+
+### 镜像形态与体积变化
+
+- 保持 **AMD64 / ARM64 单一统一镜像**（不拆分 Lite / Full），镜像内**不包含** Chromium、Xvfb 或 GeoIP 数据库。
+- 镜像未压缩总体积由 `0.9.3` 的约 **285.5 MB** 增至约 **521.5 MB**（`/app/.venv` 层约 **+177.4 MB**），主要来源于 `playwright` Python 包内嵌的 Node 驱动二进制（`playwright/driver/node` 约 146 MiB、`driver/package` 约 14 MiB、Python 绑定约 7 MiB、`greenlet` 约 2.5 MiB）与运行时系统包 `libatomic1`（约 45 KiB）。
+
+### 数据库迁移与升级/回退注意事项
+
+- 本版本包含数据库迁移 **`0024_collection_engines`**（新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 三张表，并为 `source_probes`、`hotlist_snapshots` 增加诊断字段）。
+- **升级前务必完整备份**：请先在 **系统设置 → 备份** 点击立即备份并下载 `.tar.gz` 备份文件（或停服备份现有 `/data` 数据卷）。
+- **不可直接回退挂载**：如需回退至 `0.9.3`（schema `0023`）或更早版本，**不能**用旧镜像直接挂载已升级到 `0024` 的数据卷，必须先恢复升级前的 `0023` 备份或快照后再启动旧镜像。
+
+### 已知限制
+
+- 外置 `cloakbrowser` / `flaresolverr` 的 DNS 解析与出站 TCP 连接发生在外部容器内，应用层拦截无法替代网络层隔离；请勿将 CDP（`9222`）或 FlareSolverr（`8191`）暴露到公网，并在宿主机防火墙或容器网络策略中禁止外置浏览器容器访问内网私网段及云元数据地址。
+- 浏览器响应体大小限制为多层尽最大努力提前中止 + `response.body()` 读后权威字节校验，并非外部 Chromium 进程内严格零分配读前内存上限。
+- P1/P2 功能（LET、补货/价格监控、自定义网页、自动故障切换、代理池）不在本版本范围内。
+
 ## 0.9.3 — 2026-12-01
 
 - 修复单个网站遇到 `SSLError` 后整个后台采集停止的问题。现在只记录该网站本轮连接失败，其他网站照常采集和通知，失败的网站到期自动重试。

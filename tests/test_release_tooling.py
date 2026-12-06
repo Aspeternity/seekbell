@@ -171,7 +171,7 @@ def published_release(tamper=None):
             "revision": REVISION,
             "version": "v" + VERSION,
             "digest": digest,
-            "tags": [image + ":" + VERSION, image + ":latest"],
+            "tags": [image + ":" + VERSION] + ([] if "-" in VERSION else [image + ":latest"]),
         },
         "package.json": {},
     }
@@ -197,7 +197,7 @@ def published_release(tamper=None):
         "https://api.github.com/repos/Aspeternity/seekbell/releases/tags/v" + VERSION: json.dumps(
             {
                 "draft": False,
-                "prerelease": False,
+                "prerelease": "-" in VERSION,
                 "assets": [
                     {"name": name, "browser_download_url": "asset:" + name} for name in files
                 ],
@@ -227,7 +227,8 @@ def test_release_matches_the_public_view():
         fetch=published_release(),
         compose_check=False,
     )
-    assert result["tags"][-1].endswith(":latest") and result["platforms"] == ["amd64"]
+    expected_end = ":" + VERSION if "-" in VERSION else ":latest"
+    assert result["tags"][-1].endswith(expected_end) and result["platforms"] == ["amd64"]
 
 
 @pytest.mark.parametrize("asset", ["compose.portainer.yaml", "deployment.json", "version.json"])
