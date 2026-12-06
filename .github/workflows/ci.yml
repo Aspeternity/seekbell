@@ -106,7 +106,7 @@ jobs:
       fail-fast: false
       matrix:
         suites:
-          - ui hotlist history evaluations
+          - ui hotlist history evaluations collectors
           - system history-ui-fixes live first-entry
           - linuxdo runtime approved-ui operations
           - sending workspace-stability diagnostics content-stability backup loading retention
