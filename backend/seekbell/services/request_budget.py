@@ -21,6 +21,7 @@ SITE_FAILURES = (
     "http_429",
     "connect_timeout",
     "timeout",
+    "page_load_timeout",
     "transport_error",
     "http_500",
     "http_502",
@@ -98,14 +99,28 @@ class WebsiteRequestBudget:
             # Successful manual checks still keep their own persisted cooldown.
 
     @asynccontextmanager
-    async def request(self, website_id, *, manual=False, auxiliary=False):
+    async def request(
+        self,
+        website_id,
+        *,
+        manual=False,
+        auxiliary=False,
+        timeout=None,
+        timeout_error_code="timeout",
+    ):
         """Serialize one site request; auxiliary reads share only origin-wide limits.
 
         An auxiliary read (a hotlist) neither clears the site's backoff on success nor
         extends it for path-local failures such as one feed's 403/5xx or a timeout.
+        When `timeout` is supplied, the deadline is enforced inside this single boundary
+        so a timed-out fetch records backoff at most once.
         """
         if website_id != "linuxdo":
-            yield
+            if timeout is None:
+                yield
+            else:
+                async with asyncio.timeout(timeout):
+                    yield
             return
         if self.lock.locked():
             raise SourceDeferred(self.clock() + REQUEST_GAP, "source_busy")
@@ -114,14 +129,20 @@ class WebsiteRequestBudget:
             if until > self.clock():
                 raise SourceDeferred(until, code or "source_cooldown")
             try:
-                yield
+                if timeout is None:
+                    yield
+                else:
+                    async with asyncio.timeout(timeout):
+                        yield
             except (SourceFailure, httpx.HTTPError, TimeoutError) as error:
                 if not isinstance(error, SourceFailure):
-                    error = SourceFailure(
-                        timeout_code(error)
-                        if isinstance(error, (TimeoutError, httpx.TimeoutException))
-                        else "transport_error"
-                    )
+                    if isinstance(error, httpx.TimeoutException):
+                        code = timeout_code(error)
+                    elif isinstance(error, TimeoutError):
+                        code = timeout_error_code
+                    else:
+                        code = "transport_error"
+                    error = SourceFailure(code)
                 if error.code in SITE_FAILURES and (
                     not auxiliary or error.code in ORIGIN_FAILURES or error.retry_after
                 ):

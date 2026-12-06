@@ -1,9 +1,20 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { engineErrorText, engineLabel, formatTimingBreakdown } from '../collectors'
 import { formatTime } from '../store'
 import type { ConnectionCheck } from '../shared'
 
-defineProps<{ result: ConnectionCheck; historical?: boolean }>()
+const props = defineProps<{ result: ConnectionCheck; historical?: boolean }>()
 const time = (value: number) => formatTime(new Date(value * 1000).toISOString())
+const metricsLine = computed(() => {
+  const parts: string[] = []
+  if (props.result.engine_label || props.result.engine_id)
+    parts.push('引擎：' + (props.result.engine_label || engineLabel(props.result.engine_id)))
+  if (props.result.http_status != null) parts.push('HTTP ' + props.result.http_status)
+  const timing = formatTimingBreakdown(props.result)
+  if (timing) parts.push('耗时 ' + timing)
+  return parts.join(' · ')
+})
 </script>
 <template>
   <div
@@ -39,7 +50,11 @@ const time = (value: number) => formatTime(new Date(value * 1000).toISOString())
       来源{{ historical ? '当时' : '' }}请求受限（429）。
     </p>
     <p v-else-if="result.status === 'unknown'">检查未完成，无法确定连接状态，请重新测试。</p>
-    <p v-else>诊断代码：{{ result.code }}</p>
+    <p v-else>
+      {{ engineErrorText(result.code) }}
+      <template v-if="result.code">（{{ result.code }}）</template>
+    </p>
+    <p v-if="metricsLine">{{ metricsLine }}</p>
     <p>{{ historical ? '测试时间' : '本次测试' }}：{{ time(result.started_at) }}</p>
   </div>
 </template>

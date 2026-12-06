@@ -1,3 +1,4 @@
+import type { EngineId } from './collectors'
 import type { HotlistConfiguration } from './hotlistSettings'
 export interface WebsiteDefinition {
   id: string
@@ -20,6 +21,9 @@ export interface InstalledWebsite {
   adapterId: string
   enabled: boolean
   interval: number
+  engine_id: EngineId
+  engine_available: boolean
+  engine_status: string
   health: 'pending' | 'healthy' | 'error'
   lastSuccess: string
   lastTest: string
@@ -66,6 +70,9 @@ export function createWebsite(adapterId: string): InstalledWebsite {
     adapterId,
     enabled: false,
     interval: websiteDefinition(adapterId)!.defaultInterval,
+    engine_id: 'httpx',
+    engine_available: true,
+    engine_status: 'ok',
     health: 'pending',
     lastSuccess: '',
     lastTest: '',

@@ -1,0 +1,644 @@
+"""P0-C tests: CloakBrowser CDP and FlareSolverr HTTP engines with local synthetic fixtures."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from seekbell.collectors.base import (
+    ENGINE_CLOAKBROWSER,
+    ENGINE_FLARESOLVERR,
+    FetchRequest,
+    installed_package_version,
+)
+from seekbell.collectors.cloakbrowser_engine import CloakBrowserEngine
+from seekbell.collectors.flaresolverr_engine import FlareSolverrEngine
+from seekbell.domain.errors import SourceFailure
+
+from tests.rss_samples import Chunks, rss
+
+
+class FakeCdpSession:
+    def __init__(self):
+        self.handlers = {}
+        self.detached = False
+
+    async def send(self, method, params=None):
+        return {}
+
+    def on(self, event, callback):
+        self.handlers[event] = callback
+
+    def emit(self, event, params):
+        if event in self.handlers:
+            self.handlers[event](params)
+
+    async def detach(self):
+        self.detached = True
+
+
+class FakeRequest:
+    def __init__(self, url, *, is_nav=False, resource_type="document"):
+        self.url = url
+        self._is_nav = is_nav
+        self.resource_type = resource_type
+
+    def is_navigation_request(self):
+        return self._is_nav
+
+
+class FakeRoute:
+    def __init__(self, req):
+        self.request = req
+        self.decision = None
+
+    async def continue_(self):
+        self.decision = "continue"
+
+    async def abort(self, reason=None):
+        self.decision = f"abort:{reason}"
+
+
+class FakeResponse:
+    def __init__(self, *, url, status=200, headers=None, body=b""):
+        self.url = url
+        self.status = status
+        self.headers = headers or {}
+        self._body = body
+        self.body_called = False
+
+    async def all_headers(self):
+        return dict(self.headers)
+
+    async def body(self):
+        self.body_called = True
+        return self._body
+
+
+class FakePage:
+    def __init__(self, goto_impl, cdp):
+        self._goto_impl = goto_impl
+        self.cdp = cdp
+        self.route_handler = None
+        self.closed = False
+
+    async def route(self, pattern, handler):
+        self.route_handler = handler
+
+    async def goto(self, url, *, wait_until="domcontentloaded", timeout=30000):
+        return await self._goto_impl(self, url, timeout)
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeContext:
+    def __init__(self, goto_impl, *, foreign=False):
+        self.foreign = foreign
+        self._goto_impl = goto_impl
+        self.pages = []
+        self.cdps = []
+        self.closed = False
+
+    async def new_page(self):
+        cdp = FakeCdpSession()
+        page = FakePage(self._goto_impl, cdp)
+        self.pages.append(page)
+        self.cdps.append(cdp)
+        return page
+
+    async def new_cdp_session(self, page):
+        return page.cdp
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeBrowser:
+    def __init__(self, goto_impl):
+        self._goto_impl = goto_impl
+        self.foreign_context = FakeContext(goto_impl, foreign=True)
+        self.contexts = [self.foreign_context]
+        self.created_contexts = []
+        self.closed = False
+
+    async def new_context(self, **kwargs):
+        ctx = FakeContext(self._goto_impl)
+        self.created_contexts.append(ctx)
+        self.contexts.append(ctx)
+        return ctx
+
+    async def close(self):
+        self.closed = True
+
+
+class FakePlaywright:
+    def __init__(self, goto_impl, *, connect_error=None):
+        self._goto_impl = goto_impl
+        self._connect_error = connect_error
+        self.browsers = []
+        self.ws_urls = []
+        self.stopped = False
+        self.chromium = self
+
+    async def connect_over_cdp(self, ws_url, *, timeout=10000):
+        self.ws_urls.append((ws_url, timeout))
+        if self._connect_error is not None:
+            raise self._connect_error
+        browser = FakeBrowser(self._goto_impl)
+        self.browsers.append(browser)
+        return browser
+
+    async def stop(self):
+        self.stopped = True
+
+
+def _cloakserve_transport(
+    *,
+    root_sequence=None,
+    browser_version="HeadlessChrome/158.0.8127.36",
+    ws_url="ws://cloakbrowser:9222/devtools/browser/abc-123",
+    version_status=200,
+    version_body=None,
+    queries=None,
+):
+    root_iter = list(root_sequence) if root_sequence is not None else []
+
+    async def handler(request):
+        if queries is not None:
+            queries.append(str(request.url))
+        if request.url.path == "/":
+            if not root_iter:
+                return httpx.Response(404)
+            item = root_iter.pop(0) if len(root_iter) > 1 else root_iter[0]
+            if isinstance(item, Exception):
+                raise item
+            return httpx.Response(200, json=item)
+        if request.url.path == "/json/version":
+            if version_status != 200:
+                return httpx.Response(version_status, text=version_body or "error")
+            return httpx.Response(
+                200,
+                json={"Browser": browser_version, "webSocketDebuggerUrl": ws_url},
+            )
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler)
+
+
+def test_cloakbrowser_rss_fetch_geoip_route_security_and_cleanup():
+    async def scenario():
+        queries = []
+        route_checks = []
+
+        async def goto_impl(page, url, timeout):
+            # Verify route interceptor enforces host whitelist and SSRF/resource blocking.
+            for req, expected in (
+                (FakeRequest("https://rss.nodeseek.com/", is_nav=True), "continue"),
+                (FakeRequest("https://evil.example/steal", is_nav=True), "abort:blockedbyclient"),
+                (
+                    FakeRequest("http://127.0.0.1:8000/api", resource_type="xhr"),
+                    "abort:blockedbyclient",
+                ),
+                (
+                    FakeRequest("http://169.254.169.254/latest", resource_type="fetch"),
+                    "abort:blockedbyclient",
+                ),
+                (
+                    FakeRequest("https://rss.nodeseek.com/logo.png", resource_type="image"),
+                    "abort:blockedbyclient",
+                ),
+                (
+                    FakeRequest(
+                        "https://challenges.cloudflare.com/cdn-cgi/x.js", resource_type="script"
+                    ),
+                    "continue",
+                ),
+            ):
+                r = FakeRoute(req)
+                await page.route_handler(r)
+                route_checks.append((req.url, r.decision, expected))
+            return FakeResponse(
+                url=url,
+                status=200,
+                headers={"Content-Type": "application/rss+xml", "Set-Cookie": "secret=1"},
+                body=rss([{"id": 5001}]),
+            )
+
+        pw = FakePlaywright(goto_impl)
+        engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(queries=queries),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await engine.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                {
+                    "cdp_url": "http://cloakbrowser:9222",
+                    "geoip": True,
+                    "connect_timeout": 10,
+                    "fetch_timeout": 60,
+                    "max_concurrency": 1,
+                },
+            )
+            assert res.engine == ENGINE_CLOAKBROWSER
+            assert res.status_code == 200
+            assert "set-cookie" not in res.headers
+            assert res.connect_ms is not None and res.page_ms is not None
+            assert queries == ["http://cloakbrowser:9222/json/version?geoip=true"]
+            assert all(actual == expected for _, actual, expected in route_checks)
+
+            # Cleanup closed only SeekBell's temporary context/page/cdp and disconnected browser,
+            # leaving pre-existing foreign contexts untouched.
+            browser = pw.browsers[0]
+            assert browser.closed is True
+            assert browser.foreign_context.closed is False
+            ctx = browser.created_contexts[0]
+            assert ctx.closed is True
+            assert ctx.pages[0].closed is True
+            assert ctx.cdps[0].detached is True
+        finally:
+            await engine.aclose()
+        assert pw.stopped is True
+
+    asyncio.run(scenario())
+
+
+def test_cloakbrowser_pre_memory_oversize_abort_does_not_call_response_body():
+    async def scenario():
+        responses = []
+
+        async def goto_impl(page, url, timeout):
+            page.cdp.emit(
+                "Network.responseReceived",
+                {"type": "Document", "requestId": "doc-1", "response": {"headers": {}}},
+            )
+            page.cdp.emit(
+                "Network.dataReceived",
+                {"requestId": "doc-1", "dataLength": 600, "encodedDataLength": 600},
+            )
+            page.cdp.emit(
+                "Network.dataReceived",
+                {"requestId": "doc-1", "dataLength": 600, "encodedDataLength": 600},
+            )
+            await asyncio.sleep(0.05)
+            resp = FakeResponse(url=url, status=200, body=b"x" * 1200)
+            responses.append(resp)
+            return resp
+
+        pw = FakePlaywright(goto_impl)
+        engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            with pytest.raises(SourceFailure) as caught:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://rss.nodeseek.com/",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                        max_bytes=1000,
+                    ),
+                    {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 15},
+                )
+            assert caught.value.code == "response_too_large"
+            assert all(not r.body_called for r in responses)
+            assert pw.browsers[0].created_contexts[0].closed is True
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cloakbrowser_concurrency_cancellation_and_error_classification():
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_goto(page, url, timeout):
+            entered.set()
+            await release.wait()
+            return FakeResponse(
+                url=url,
+                status=200,
+                headers={"Content-Type": "application/rss+xml"},
+                body=rss([{"id": 6001}]),
+            )
+
+        pw = FakePlaywright(slow_goto)
+        engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+            queue_wait_timeout=0.05,
+        )
+        cfg = {"cdp_url": "http://cloakbrowser:9222", "max_concurrency": 1, "fetch_timeout": 20}
+        req = FetchRequest(
+            url="https://rss.nodeseek.com/",
+            expected_format="rss",
+            website_id="nodeseek",
+            accept="application/rss+xml",
+        )
+        try:
+            first = asyncio.create_task(engine.fetch(req, cfg))
+            await entered.wait()
+            # Second concurrent task hits browser_busy cleanly.
+            with pytest.raises(SourceFailure) as busy:
+                await engine.fetch(req, cfg)
+            assert busy.value.code == "browser_busy"
+
+            # Cancelling the in-flight task still cleans up its context/page and frees the slot.
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert pw.browsers[0].created_contexts[0].closed is True
+            assert pw.browsers[0].created_contexts[0].pages[0].closed is True
+            assert engine._active == 0
+
+            # Subsequent task succeeds after cancellation released the slot.
+            release.set()
+            ok = await engine.fetch(req, cfg)
+            assert ok.status_code == 200
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cloakbrowser_rejects_cross_host_ws_and_detects_license_and_geoip_mismatch():
+    async def scenario():
+        # Cross-host WebSocket SSRF attempt must fail as cdp_connect_failed.
+        pw = FakePlaywright(lambda p, u, t: None)
+        ssrf_engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(ws_url="ws://evil.example:9222/devtools/browser/x"),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await ssrf_engine.check({"cdp_url": "http://cloakbrowser:9222", "geoip": False})
+            assert res.status == "error" and res.error_code == "cdp_connect_failed"
+            assert res.client_version == installed_package_version("playwright")
+        finally:
+            await ssrf_engine.aclose()
+
+        # License concurrency limit from /json/version 502/429.
+        lic_engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(
+                version_status=503,
+                version_body='{"error": "CloakBrowser Pro: session limit reached (exit code 76)"}',
+            ),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await lic_engine.check({"cdp_url": "http://cloakbrowser:9222", "geoip": False})
+            assert res.status == "error" and res.error_code == "license_concurrency_limit"
+        finally:
+            await lic_engine.aclose()
+
+        # Existing shared browser without GeoIP while SeekBell wants geoip=True -> mismatch.
+        mismatch_engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(
+                root_sequence=[
+                    {
+                        "status": "ok",
+                        "active": 1,
+                        "idle_timeout": 300.0,
+                        "processes": {"__default__": {"timezone": None, "locale": None}},
+                    },
+                    {
+                        "status": "ok",
+                        "active": 1,
+                        "idle_timeout": 300.0,
+                        "processes": {"__default__": {"timezone": None, "locale": None}},
+                    },
+                ],
+                browser_version="HeadlessChrome/158.0.8127.36",
+            ),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await mismatch_engine.check(
+                {"cdp_url": "http://cloakbrowser:9222", "geoip": True}
+            )
+            assert res.status == "ok"
+            assert res.browser_version == "HeadlessChrome/158.0.8127.36"
+            assert res.geoip_status == "mismatch"
+            assert res.shared_browser_running is True
+            assert res.idle_timeout == 300.0
+        finally:
+            await mismatch_engine.aclose()
+
+        # Fresh shared browser started with geoip=True -> active!
+        active_engine = CloakBrowserEngine(
+            transport=_cloakserve_transport(
+                root_sequence=[
+                    {"status": "ok", "active": 0, "idle_timeout": 300.0, "processes": {}},
+                    {
+                        "status": "ok",
+                        "active": 1,
+                        "idle_timeout": 300.0,
+                        "processes": {"__default__": {"timezone": "Asia/Tokyo", "locale": "ja-JP"}},
+                    },
+                ],
+            ),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await active_engine.check({"cdp_url": "http://cloakbrowser:9222", "geoip": True})
+            assert res.status == "ok"
+            assert res.geoip_status == "active"
+            assert res.actual_timezone == "Asia/Tokyo"
+            assert res.actual_locale == "ja-JP"
+        finally:
+            await active_engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_flaresolverr_check_fetch_unwrapping_and_error_classification():
+    async def scenario():
+        requests_seen = []
+
+        async def handler(request):
+            requests_seen.append((request.method, str(request.url)))
+            if request.method == "GET" and request.url.path == "/":
+                return httpx.Response(
+                    200,
+                    json={"msg": "FlareSolverr is ready!", "version": "3.3.21"},
+                )
+            body = json.loads(request.content.decode())
+            assert body["cmd"] == "request.get"
+            assert "returnRawHtml" not in body
+            target = body["url"]
+            if target.endswith("/wrapped-json"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "message": "Challenge solved!",
+                        "startTimestamp": 1000,
+                        "endTimestamp": 2400,
+                        "version": "3.3.21",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "application/json"},
+                            "response": (
+                                '<html><head></head><body><pre>{"posts":[]}</pre></body></html>'
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/wrapped-rss"):
+                xml = rss([{"id": 7001}]).decode("utf-8")
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "application/rss+xml"},
+                            "response": (
+                                '<html><body><div id="webkit-xml-viewer-source-xml">'
+                                f"{xml}</div></body></html>"
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/http-429"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 429,
+                            "headers": {"Retry-After": "90"},
+                            "response": "<html>Too many requests</html>",
+                        },
+                    },
+                )
+            if target.endswith("/challenge-html"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "text/html"},
+                            "response": (
+                                "<!DOCTYPE html><html><head><title>Just a moment...</title>"
+                                "</head><body>Checking browser</body></html>"
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/api-timeout"):
+                return httpx.Response(
+                    500,
+                    json={"status": "error", "message": "Error: Maximum timeout reached."},
+                )
+            if target.endswith("/oversize"):
+                return httpx.Response(
+                    200,
+                    stream=Chunks(b"x" * (3 * 1024 * 1024)),
+                )
+            return httpx.Response(500, text="unexpected")
+
+        engine = FlareSolverrEngine(transport=httpx.MockTransport(handler))
+        cfg = {"url": "http://flaresolverr:8191", "fetch_timeout": 30}
+        try:
+            chk = await engine.check(cfg)
+            assert chk.status == "ok" and chk.service_version == "3.3.21"
+            assert chk.client_version == installed_package_version("httpx")
+
+            # Wrapped JSON unwrapped cleanly.
+            jres = await engine.fetch(
+                FetchRequest(
+                    url="https://api.bimg.eu.org/wrapped-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert jres.engine == ENGINE_FLARESOLVERR
+            assert jres.body == b'{"posts":[]}'
+            assert jres.page_ms == 1400
+
+            # Wrapped RSS unwrapped cleanly.
+            rres = await engine.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/wrapped-rss",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert b"<rss" in rres.body
+
+            # HTTP 200 from FlareSolverr with solution.status=429 must fail with retry_after!
+            with pytest.raises(SourceFailure) as rate:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/http-429",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert rate.value.code == "http_429"
+            assert rate.value.retry_after == 90
+            assert rate.value.http_status == 429
+
+            # HTML challenge page returned as 200 must never pass as RSS/JSON!
+            with pytest.raises(SourceFailure) as chal:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/challenge-html",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert chal.value.code == "access_challenge"
+
+            # FlareSolverr timeout error classified as page_load_timeout.
+            with pytest.raises(SourceFailure) as tmo:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/api-timeout",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert tmo.value.code == "page_load_timeout"
+
+            # Streaming oversize envelope aborted before full memory buffering.
+            with pytest.raises(SourceFailure) as big:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/oversize",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                        max_bytes=1024,
+                    ),
+                    cfg,
+                )
+            assert big.value.code == "response_too_large"
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())

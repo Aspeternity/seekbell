@@ -34,11 +34,26 @@ export interface Problem {
   failures: number | null
   guide: Guide
 }
+export interface SourceRunSummary {
+  engine_id: string
+  engine_label: string
+  status: string
+  code: string | null
+  http_status: number | null
+  duration_ms: number | null
+  connect_ms: number | null
+  page_ms: number | null
+  item_count: number | null
+  at: number
+}
 export interface SourceRow {
   website_id: string
   source_id: string
   name: string
   enabled: boolean
+  engine_id?: string
+  engine_label?: string
+  engine_status?: string
   schedule: StatusNode
   fetch: StatusNode
   parse: StatusNode
@@ -46,6 +61,7 @@ export interface SourceRow {
   last_success_at: number | null
   next_attempt_at: number | null
   gap_at: number | null
+  last_run?: SourceRunSummary | null
 }
 export interface TargetRow {
   id: string
@@ -58,10 +74,27 @@ export interface TargetRow {
   uncertain: number
   last: { result: string; code: string | null; at: number } | null
 }
+export interface HotlistListStatus extends StatusNode {
+  period: string
+  period_label: string
+  engine_id?: string
+  engine_label?: string
+  http_status?: number | null
+  duration_ms?: number | null
+  connect_ms?: number | null
+  page_ms?: number | null
+  item_count?: number | null
+  next_attempt_at?: number | null
+  error_code?: string | null
+}
 export interface HotlistSite {
   website_id: string
   name: string
-  lists: (StatusNode & { period: string; period_label: string })[]
+  engine_id?: string
+  effective_engine_id?: string
+  engine_label?: string
+  engine_status?: string
+  lists: HotlistListStatus[]
 }
 export interface ServiceRow {
   id: string
@@ -111,7 +144,20 @@ export interface ProblemDetail {
   ended_at: number | null
   failures: number | null
   guide: Guide
-  recent: { at: number; tone: Tone; label: string; text: string }[]
+  recent: {
+    at: number
+    tone: Tone
+    label: string
+    text: string
+    engine_id?: string
+    engine_label?: string
+    http_status?: number | null
+    duration_ms?: number | null
+    connect_ms?: number | null
+    page_ms?: number | null
+    item_count?: number | null
+    code?: string | null
+  }[]
   alerts: {
     phase: 'fault' | 'reminder' | 'recovery'
     target_name: string

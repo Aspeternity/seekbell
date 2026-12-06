@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import secrets
 import signal
 import threading
@@ -18,6 +19,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from seekbell.api.auth import router as auth_router
 from seekbell.api.backups import router as backups_router
 from seekbell.api.backups import setup_router as backup_setup_router
+from seekbell.api.collectors import router as collectors_router
 from seekbell.api.history import router as history_router
 from seekbell.api.hotlists import router as hotlists_router
 from seekbell.api.management import router as management_router
@@ -26,6 +28,7 @@ from seekbell.api.sending import install_errors
 from seekbell.api.sending import router as sending_router
 from seekbell.api.settings import router as settings_router
 from seekbell.api.system import router
+from seekbell.collectors.manager import CollectionEngineManager
 from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
@@ -134,7 +137,16 @@ def create_app(
                 app.state.vault.unseal(key, kind, ciphertext)
             registry = NotifierRegistry(app.state.vault)
             stack.push_async_callback(registry.aclose)
-            runtime = (runtime_factory or Runtime)(engine, registry.notifiers)
+            # Push engine_manager.aclose BEFORE hotlists & runtime so LIFO unwind stops
+            # all background actors and hotlist tasks before closing Playwright / HTTP clients.
+            engine_manager = CollectionEngineManager()
+            app.state.engine_manager = engine_manager
+            stack.push_async_callback(engine_manager.aclose)
+            factory = runtime_factory or Runtime
+            if "engine_manager" in inspect.signature(factory).parameters:
+                runtime = factory(engine, registry.notifiers, engine_manager=engine_manager)
+            else:
+                runtime = factory(engine, registry.notifiers)
             runtime.crash_records = app.state.crash_records
             request_budget = getattr(runtime, "request_budget", None) or WebsiteRequestBudget(
                 engine
@@ -146,6 +158,7 @@ def create_app(
                     engine=engine,
                     request_budget=request_budget,
                     collection_active=lambda: runtime.active,
+                    engine_manager=engine_manager,
                 )
             )
             # Test factories also follow the live catalog of visible hotlists.
@@ -257,6 +270,7 @@ def create_app(
     app.include_router(router)
     app.include_router(auth_router)
     app.include_router(management_router)
+    app.include_router(collectors_router)
     app.include_router(settings_router)
     app.include_router(hotlists_router)
     app.include_router(backups_router)

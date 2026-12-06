@@ -7,6 +7,7 @@ import type { TelegramPreviewMessage, NotificationPreviewOptions } from './notif
 import type { Task, Sample } from './model'
 import { emptyTask } from './model'
 import { createWebsite, websiteDefinition } from './websites'
+import type { EngineId } from './collectors'
 import type { InstalledWebsite } from './websites'
 import type { HotlistSettingsInput } from './hotlistSettings'
 import type { ConnectionCheck, WorkspaceState, Target } from './shared'
@@ -16,6 +17,7 @@ const empty = (): WorkspaceState => ({
   tasks: [],
   targets: [],
   websites: [],
+  collectors: [],
   settings: {
     workspaceName: '个人工作空间',
     workspaceDescription: 'Administrator',
@@ -87,10 +89,14 @@ export async function sendRequest(
       Object.assign(state, empty())
       window.dispatchEvent(new Event('seekbell-session-expired'))
     }
-    // The status lets a form tell a version conflict from an ordinary failure.
+    // The status lets a form tell a version conflict or engine-in-use from an ordinary failure.
     throw Object.assign(
       new Error(typeof data.detail === 'string' ? data.detail : '操作失败，请检查配置后重试。'),
-      { status: response.status },
+      {
+        status: response.status,
+        code: typeof data.code === 'string' ? data.code : undefined,
+        references: Array.isArray(data.references) ? data.references : undefined,
+      },
     )
   }
   const readOnlyTrial =
@@ -244,6 +250,7 @@ export async function refresh() {
     ...w,
     lastSuccess: w.lastSuccess ? new Date(w.lastSuccess * 1000).toISOString() : '',
   }))
+  state.collectors = Array.isArray(data.collectors) ? data.collectors : []
   state.tasks = data.tasks.map((t: any) => ({
     ...emptyTask(),
     id: t.id,
@@ -298,10 +305,12 @@ export async function saveWebsite(
   interval: number,
   enabled = website.enabled,
   hotlist?: HotlistSettingsInput,
+  engineId?: EngineId,
 ) {
   await request('manage/websites/' + website.id, 'PUT', {
     interval,
     enabled,
+    ...(engineId ? { engine_id: engineId } : {}),
     ...(hotlist ? { hotlist } : {}),
   })
   await refresh()

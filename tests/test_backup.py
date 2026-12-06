@@ -532,6 +532,13 @@ def older_archive(archive, tmp_path):
             connection.execute("DROP TABLE system_events")
             connection.execute("ALTER TABLE system_events_old RENAME TO system_events")
             connection.execute("CREATE INDEX ix_system_events_at ON system_events (at, id)")
+            # Before 0024 there were no collector engines or per-run engine diagnostics.
+            connection.execute("DROP TABLE source_run_metrics")
+            connection.execute("DROP TABLE website_engine_settings")
+            connection.execute("DROP TABLE collector_engines")
+            for col in ("engine_id", "duration_ms", "connect_ms", "page_ms", "http_status"):
+                connection.execute(f"ALTER TABLE source_probes DROP COLUMN {col}")
+            connection.execute("ALTER TABLE hotlist_snapshots DROP COLUMN engine_id")
             connection.execute("UPDATE alembic_version SET version_num='0018_settings_maintenance'")
             connection.commit()
         files["seekbell.sqlite3"] = path.read_bytes()

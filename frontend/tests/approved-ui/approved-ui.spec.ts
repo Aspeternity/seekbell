@@ -57,6 +57,7 @@ test('production pages preserve the approved UI while using real persisted data'
   await page.goto('/#/settings/preferences')
   await expect(page.locator('.settings-categories button')).toHaveText([
     '通用',
+    '采集引擎',
     '告警',
     '数据',
     '备份',
@@ -117,6 +118,7 @@ test('production pages preserve the approved UI while using real persisted data'
     '/notifications/targets',
     '/operations/deliveries',
     '/settings/preferences',
+    '/settings/collectors',
     '/settings/alerts',
     '/settings/data',
     '/settings/backup',

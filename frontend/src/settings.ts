@@ -4,6 +4,7 @@ import { confirmAction, formatTime } from './store'
 // The single definition of the settings tabs: the shell renders it and the router checks it.
 export const settingsTabs = [
   { value: 'preferences', label: '通用' },
+  { value: 'collectors', label: '采集引擎' },
   { value: 'alerts', label: '告警' },
   { value: 'data', label: '数据' },
   { value: 'backup', label: '备份' },

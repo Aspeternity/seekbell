@@ -10,7 +10,7 @@ FROM ghcr.io/astral-sh/uv:0.13.1 AS uv
 FROM python:3.12-slim-bookworm AS backend
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 COPY pyproject.toml uv.lock ./
 COPY backend/ backend/
 RUN uv sync --frozen --no-dev --no-editable
@@ -26,8 +26,12 @@ ENV PATH="/app/.venv/bin:$PATH" \
     SEEKBELL_STATIC_DIR=/app/frontend/dist \
     SEEKBELL_BUILD_REVISION=$VCS_REF
 WORKDIR /app
+# Install only libatomic1 (needed by Playwright's CDP driver binary; no browser is installed).
 # No setuid/setgid programs remain, so nothing in the container can gain privileges.
-RUN groupadd --gid 10001 seekbell \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 seekbell \
     && useradd --uid 10001 --gid seekbell --no-create-home seekbell \
     && mkdir /data && chown seekbell:seekbell /data \
     && find / -xdev -perm /6000 -type f -exec chmod a-s {} +

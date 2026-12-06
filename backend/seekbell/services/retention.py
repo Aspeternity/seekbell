@@ -18,6 +18,7 @@ from seekbell.db.models import (
     RetentionPolicy,
     RuleHit,
     SourceRun,
+    SourceRunMetric,
     SystemEvent,
     TargetTestAttempt,
     TaskEvaluation,
@@ -346,6 +347,8 @@ class HistoryRetention:
                         .limit(self.batch_size)
                     )
                 )
+                if model is SourceRun and keys:
+                    remove(session, SourceRunMetric, SourceRunMetric.run_id.in_(keys))
                 counts[label] = remove(session, model, model.id.in_(keys)) if keys else 0
                 full |= len(keys) == self.batch_size
 

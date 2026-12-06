@@ -12,13 +12,14 @@ from contextlib import asynccontextmanager, suppress
 import httpx
 from sqlalchemy.orm import Session
 
-from seekbell.collectors.http import (
-    SOURCE_TIMEOUT,
-    SOURCE_TOTAL_TIMEOUT,
-    public_client,
-    public_response,
-    source_failure,
+from seekbell.collectors.base import (
+    ENGINE_CONFIG_BLOCKED_CODES,
+    ENGINE_HTTPX,
+    FetchRequest,
 )
+from seekbell.collectors.http import SOURCE_TIMEOUT, public_client
+from seekbell.collectors.httpx_engine import HttpxEngine
+from seekbell.collectors.manager import CollectionEngineManager, EngineSnapshot, snapshot_engine
 from seekbell.db.models import (
     HotlistSnapshot,
     Source,
@@ -28,6 +29,7 @@ from seekbell.db.models import (
 )
 from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
+from seekbell.services.collectors import resolve_hotlist_engine
 from seekbell.services.hotlist_settings import configuration
 from seekbell.sites.hotlists import HOTLIST_SOURCES, number, text
 from seekbell.sites.registry import BUILTIN_ADAPTERS
@@ -35,6 +37,25 @@ from seekbell.sites.registry import BUILTIN_ADAPTERS
 MAX_BYTES = 1024 * 1024
 logger = logging.getLogger(__name__)
 WAITING_CODES = ("source_busy", "source_cooldown", "collection_priority")
+EXPOSED_FAILURE_CODES = frozenset(
+    {
+        "http_403",
+        "http_429",
+        "access_challenge",
+        "engine_disabled",
+        "engine_not_configured",
+        "engine_unavailable",
+        "engine_unreachable",
+        "cdp_connect_failed",
+        "browser_busy",
+        "license_concurrency_limit",
+        "page_load_timeout",
+        "engine_response_error",
+        "response_too_large",
+        "unexpected_content_type",
+        "invalid_json",
+    }
+)
 # Keep every visible list warm while viewed and for this long after the last viewer left.
 VIEW_GRACE = 900
 WARM_TICK = 60
@@ -56,6 +77,7 @@ class HotlistService:
         engine=None,
         request_budget=None,
         collection_active=None,
+        engine_manager: CollectionEngineManager | None = None,
     ):
         self.clock, self.engine, self.request_budget = clock, engine, request_budget
         self.collection_active = collection_active or (lambda: False)
@@ -68,6 +90,8 @@ class HotlistService:
                 "User-Agent": "SeekBell/0.1",
             },
         )
+        self._httpx_engine = HttpxEngine(client=self.client, owns_client=False, clock=clock)
+        self.engine_manager = engine_manager
         self.cache, self.states, self.pending, self.started = {}, {}, {}, {}
         self.loaded = set()
         self.closed = False
@@ -82,8 +106,10 @@ class HotlistService:
         self.changed.set()
         self.changed = asyncio.Event()
 
-    def wake(self):
+    def wake(self, *, nudge: bool = False):
         """Release waiting board reads so they re-check their stop condition."""
+        if nudge:
+            self.nudge.set()
         self._notify()
 
     async def aclose(self):
@@ -96,11 +122,20 @@ class HotlistService:
         await self.client.aclose()
 
     @asynccontextmanager
-    async def _budget(self, website_id):
+    async def _budget(self, website_id, *, timeout=None, timeout_error_code="timeout"):
         if self.request_budget is None:
-            yield
+            if timeout is None:
+                yield
+            else:
+                async with asyncio.timeout(timeout):
+                    yield
         else:
-            async with self.request_budget.request(website_id, auxiliary=True):
+            async with self.request_budget.request(
+                website_id,
+                auxiliary=True,
+                timeout=timeout,
+                timeout_error_code=timeout_error_code,
+            ):
                 yield
 
     def _load(self, key):
@@ -152,7 +187,12 @@ class HotlistService:
                         "comments": number(entry.get("comments")),
                     }
                 )
-            return {"fetched_at": fetched, "source_updated_at": updated, "items": items}
+            return {
+                "fetched_at": fetched,
+                "source_updated_at": updated,
+                "engine_id": row.engine_id or ENGINE_HTTPX,
+                "items": items,
+            }
 
     def _save(self, key, snapshot):
         with write_session(self.engine) as session:
@@ -162,44 +202,67 @@ class HotlistService:
                 session.add(row)
             row.fetched_at = snapshot["fetched_at"]
             row.source_updated_at = snapshot["source_updated_at"]
+            row.engine_id = snapshot.get("engine_id") or ENGINE_HTTPX
             row.items = snapshot["items"]
 
-    async def _fetch(self, source, period):
+    async def _fetch(self, source, period, engine_snap: EngineSnapshot):
         accept = (
             "application/rss+xml, application/xml, text/xml"
             if source.format == "rss"
             else "application/json"
         )
-        async with (
-            self._budget(source.website_id),
-            public_response(
-                self.client, source.endpoints[period], headers={"Accept": accept}
-            ) as response,
+        request = FetchRequest(
+            url=source.endpoints[period],
+            expected_format=source.format,
+            website_id=source.website_id,
+            accept=accept,
+            max_bytes=MAX_BYTES,
+            purpose="hotlist",
+        )
+        if engine_snap.engine_id == ENGINE_HTTPX:
+            timeout = self._httpx_engine.total_timeout(None)
+        elif self.engine_manager is not None:
+            timeout = self.engine_manager.total_timeout(engine_snap.engine_id, engine_snap.config)
+        else:
+            raise SourceFailure("engine_unavailable", engine=engine_snap.engine_id, duration_ms=0)
+        async with self._budget(
+            source.website_id,
+            timeout=timeout,
+            timeout_error_code=(
+                "timeout" if engine_snap.engine_id == ENGINE_HTTPX else "page_load_timeout"
+            ),
         ):
-            failure = source_failure(response, self.clock())
-            if failure is not None:
-                raise failure
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ValueError("invalid_snapshot")
-            if source.format == "rss" and (
-                response.headers.get("content-type", "").split(";")[0].lower()
-                not in ("application/rss+xml", "application/xml", "text/xml")
-            ):
-                raise ValueError("invalid_snapshot")
-            raw = bytearray()
-            async for chunk in response.aiter_raw():
-                raw.extend(chunk)
-                if len(raw) > MAX_BYTES:
-                    raise ValueError("invalid_snapshot")
-        return raw
+            if engine_snap.engine_id == ENGINE_HTTPX:
+                return await self._httpx_engine.fetch(request)
+            return await self.engine_manager.fetch(
+                engine_snap.engine_id,
+                request,
+                snapshot=engine_snap,
+            )
 
-    async def _refresh(self, source, period, key, state):
+    async def _refresh(self, source, period, key, state, engine_snap: EngineSnapshot):
         retry_after = None
         code = "source_unavailable"
+        engine_id = engine_snap.engine_id
+        http_status = duration_ms = connect_ms = page_ms = None
         try:
-            async with asyncio.timeout(SOURCE_TOTAL_TIMEOUT):
-                raw = await self._fetch(source, period)
-                snapshot = await asyncio.to_thread(source.parse, raw, self.clock())
+            result = await self._fetch(source, period, engine_snap)
+            engine_id = result.engine
+            http_status = result.status_code
+            duration_ms = result.duration_ms
+            connect_ms = result.connect_ms
+            page_ms = result.page_ms
+            try:
+                snapshot = await asyncio.to_thread(source.parse, result.body, self.clock())
+            except json.JSONDecodeError:
+                raise SourceFailure(
+                    "invalid_json",
+                    engine=engine_id,
+                    http_status=http_status,
+                    duration_ms=duration_ms,
+                    connect_ms=connect_ms,
+                    page_ms=page_ms,
+                ) from None
             old = self.cache.get(key)
             updated = snapshot["source_updated_at"]
             if (
@@ -209,30 +272,58 @@ class HotlistService:
                 and updated < old["source_updated_at"]
             ):
                 raise ValueError("invalid_snapshot")
+            snapshot["engine_id"] = engine_id
             if self.engine is not None:
                 await database_call(self._save, key, snapshot)
             self.cache[key] = snapshot
-            state.update(next_attempt_at=0, failures=0, error_code=None, deferred=False)
+            state.update(
+                next_attempt_at=0,
+                failures=0,
+                error_code=None,
+                deferred=False,
+                engine_id=engine_id,
+                http_status=http_status,
+                duration_ms=duration_ms,
+                connect_ms=connect_ms,
+                page_ms=page_ms,
+                item_count=len(snapshot["items"]),
+            )
             return
         except SourceDeferred as error:
             state.update(
-                next_attempt_at=error.next_attempt_at, error_code=error.code, deferred=True
+                next_attempt_at=error.next_attempt_at,
+                error_code=error.code,
+                deferred=True,
+                engine_id=engine_id,
             )
             return
         except SourceFailure as error:
             retry_after = error.retry_after
-            if error.code in ("http_403", "http_429", "access_challenge"):
+            engine_id = error.engine or engine_id
+            http_status = error.http_status
+            duration_ms = error.duration_ms
+            connect_ms = error.connect_ms
+            page_ms = error.page_ms
+            if error.code in EXPOSED_FAILURE_CODES:
                 code = error.code
-        except (TimeoutError, httpx.HTTPError, ValueError, OverflowError):
+        except TimeoutError:
+            code = "source_unavailable" if engine_id == ENGINE_HTTPX else "page_load_timeout"
+        except (httpx.HTTPError, ValueError, OverflowError):
             pass
         state["deferred"] = False
         state["failures"] = min(6, state["failures"] + 1)
         state["error_code"] = code
+        state["engine_id"] = engine_id
+        state["http_status"] = http_status
+        state["duration_ms"] = duration_ms
+        state["connect_ms"] = connect_ms
+        state["page_ms"] = page_ms
         logger.warning(
-            "Hotlist refresh failed: website=%s period=%s code=%s",
+            "Hotlist refresh failed: website=%s period=%s code=%s engine=%s",
             source.website_id,
             period,
             code,
+            engine_id,
         )
         state["next_attempt_at"] = self.clock() + max(
             min(300 if source.website_id == "linuxdo" else 600, 30 * 2 ** (state["failures"] - 1)),
@@ -252,8 +343,13 @@ class HotlistService:
     def _policy(self, website_id, period, collection_active):
         source = HOTLIST_SOURCES[website_id]
         interval, collection_at = source.recommended_interval(period), math.inf
+        engine_snap = EngineSnapshot(
+            engine_id=ENGINE_HTTPX, enabled=True, config={}, available=True
+        )
         if self.engine is not None:
             with Session(self.engine) as session:
+                _, effective_engine_id = resolve_hotlist_engine(session, website_id)
+                engine_snap = snapshot_engine(session, effective_engine_id)
                 installation = session.get(WebsiteInstallation, website_id)
                 if installation is not None:
                     policy = configuration(website_id, installation.hotlist_settings)
@@ -266,7 +362,7 @@ class HotlistService:
                         website = session.get(Website, website_id)
                         if rss.enabled and website.enabled:
                             collection_at = state.next_attempt_at
-        return interval, collection_at
+        return interval, collection_at, engine_snap
 
     async def _prepare(self, website_id, period, collection_active=False):
         if self.closed:
@@ -274,9 +370,21 @@ class HotlistService:
         source = HOTLIST_SOURCES[website_id]
         key = website_id, source.provider_id, period
         state = self.states.setdefault(
-            key, {"next_attempt_at": 0, "failures": 0, "error_code": None, "deferred": False}
+            key,
+            {
+                "next_attempt_at": 0,
+                "failures": 0,
+                "error_code": None,
+                "deferred": False,
+                "engine_id": ENGINE_HTTPX,
+                "http_status": None,
+                "duration_ms": None,
+                "connect_ms": None,
+                "page_ms": None,
+                "item_count": None,
+            },
         )
-        interval, collection_at = await database_call(
+        interval, collection_at, engine_snap = await database_call(
             self._policy, website_id, period, collection_active
         )
         if self.engine is not None and key not in self.loaded:
@@ -289,7 +397,7 @@ class HotlistService:
         oldest = self.clock() - source.snapshot_max_age(period)
         if key in self.cache and self.cache[key]["fetched_at"] < oldest:
             del self.cache[key]
-        return source, key, state, interval, collection_at
+        return source, key, state, interval, collection_at, engine_snap
 
     def _due(self, key, state, interval):
         # Successful freshness and failed-attempt backoff are independent. A new
@@ -305,7 +413,7 @@ class HotlistService:
         if period in source.staggered:
             for other in source.periods:
                 if other not in source.staggered:
-                    _, key, state, interval, _ = await self._prepare(website_id, other)
+                    _, key, state, interval, _, _ = await self._prepare(website_id, other)
                     until = max(until, self.started.get(key, -STAGGER) + STAGGER)
                     due = self._due(key, state, interval)
                     if due < self.clock() + STAGGER:
@@ -317,12 +425,27 @@ class HotlistService:
         paced); paced is when a staggered list may go, leaving its state and the board
         untouched. Automatic refreshes stagger; an explicit single read does not.
         """
-        source, key, state, interval, collection_at = await self._prepare(
+        source, key, state, interval, collection_at, engine_snap = await self._prepare(
             website_id, period, self.collection_active()
         )
         before = dict(state)
         paced = 0
         task = self.pending.get(key)
+        if task is None and not engine_snap.available:
+            # Mark config-blocked state cleanly without network IO, cache loss or retry spam.
+            blocked_code = engine_snap.blocked_code or "engine_unavailable"
+            state.update(
+                error_code=blocked_code,
+                deferred=False,
+                engine_id=engine_snap.engine_id,
+                next_attempt_at=0,
+            )
+            if state != before:
+                self._notify()
+            return key, interval, None, 0
+        if task is None and state["error_code"] in ENGINE_CONFIG_BLOCKED_CODES:
+            # Engine was re-enabled or switched: clear blocked marker so due refreshes resume.
+            state.update(error_code=None, failures=0, next_attempt_at=0, deferred=False)
         if task is None and state["deferred"] and self.request_budget is not None:
             until, code = await database_call(self.request_budget.view, website_id)
             if until <= self.clock():
@@ -355,7 +478,9 @@ class HotlistService:
                         deferred=True,
                     )
                 else:
-                    task = asyncio.create_task(self._refresh(source, period, key, state))
+                    task = asyncio.create_task(
+                        self._refresh(source, period, key, state, engine_snap)
+                    )
                     self.pending[key], self.started[key] = task, self.clock()
                     task.add_done_callback(lambda finished: self._finished(key, finished))
                     self._notify()
@@ -366,7 +491,12 @@ class HotlistService:
     def _render(self, website_id, period, key, interval):
         source, state, snapshot = HOTLIST_SOURCES[website_id], self.states[key], self.cache.get(key)
         task = self.pending.get(key)
-        quiet = snapshot and self.clock() <= snapshot["fetched_at"] + QUIET_INTERVALS * interval
+        blocked = state["error_code"] in ENGINE_CONFIG_BLOCKED_CODES
+        quiet = (
+            not blocked
+            and snapshot
+            and self.clock() <= snapshot["fetched_at"] + QUIET_INTERVALS * interval
+        )
         return {
             **source.metadata(),
             "period": period,
@@ -381,6 +511,8 @@ class HotlistService:
             else "unavailable",
             "refreshing": task is not None and not task.done(),
             "error_code": None if quiet else state["error_code"],
+            "engine_id": state.get("engine_id")
+            or (snapshot.get("engine_id") if snapshot else ENGINE_HTTPX),
             "next_attempt_at": self._due(key, state, interval),
             "refresh_interval": interval,
             "source_updated_at": snapshot["source_updated_at"] if snapshot else None,
@@ -465,7 +597,7 @@ class HotlistService:
         lists = []
         for website_id, periods in await database_call(self.catalog):
             for period in periods:
-                _, key, _, interval, _ = await self._prepare(website_id, period)
+                _, key, _, interval, _, _ = await self._prepare(website_id, period)
                 lists.append(self._render(website_id, period, key, interval))
         tag = hashlib.sha256(json.dumps(lists, sort_keys=True).encode()).hexdigest()[:32]
         return {"tag": tag, "lists": lists}

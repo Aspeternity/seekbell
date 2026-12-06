@@ -2,6 +2,13 @@
 import AppSelect from '../components/AppSelect.vue'
 import WebsiteHotlistSettings from '../components/WebsiteHotlistSettings.vue'
 import WebsiteConnectionTest from '../components/WebsiteConnectionTest.vue'
+import {
+  engineLabel,
+  engineShortLabel,
+  engineStatusText,
+  type CollectorSummary,
+  type EngineId,
+} from '../collectors'
 import { hotlistDraft, hotlistInput, hotlistError } from '../hotlistSettings'
 import type { HotlistDraft } from '../hotlistSettings'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
@@ -31,7 +38,11 @@ const search = ref(''),
 const panel = ref<HTMLDialogElement>(),
   mode = ref<'catalog' | 'detail'>('catalog'),
   selectedId = ref('')
-const draft = reactive({ interval: 10, hotlist: null as HotlistDraft | null })
+const draft = reactive({
+  interval: 10,
+  engineId: 'httpx' as EngineId,
+  hotlist: null as HotlistDraft | null,
+})
 const baseline = ref(''),
   error = ref('')
 const selected = computed(() => state.websites.find((w) => w.id === selectedId.value))
@@ -75,6 +86,53 @@ const available = computed(() =>
     (w.name + ' ' + w.description).toLowerCase().includes(catalogSearch.value.trim().toLowerCase()),
   ),
 )
+const collectorList = computed<CollectorSummary[]>(() =>
+  state.collectors.length
+    ? state.collectors
+    : [
+        {
+          id: 'httpx',
+          label: '原生 HTTPX',
+          builtin: true,
+          enabled: true,
+          available: true,
+          status_code: 'ok',
+          unavailable_reason: null,
+        },
+        {
+          id: 'cloakbrowser',
+          label: '外置 CloakBrowser',
+          builtin: false,
+          enabled: false,
+          available: false,
+          status_code: 'engine_disabled',
+          unavailable_reason: '该采集引擎已禁用',
+        },
+        {
+          id: 'flaresolverr',
+          label: '外置 FlareSolverr',
+          builtin: false,
+          enabled: false,
+          available: false,
+          status_code: 'engine_disabled',
+          unavailable_reason: '该采集引擎已禁用',
+        },
+      ],
+)
+const rssEngineOptions = computed(() =>
+  collectorList.value.map((item) => ({
+    value: item.id,
+    label: item.builtin
+      ? item.label + '（默认）'
+      : item.available
+        ? item.label
+        : `${item.label}（${engineStatusText(item.status_code)}）`,
+    disabled: !item.available && selected.value?.engine_id !== item.id,
+  })),
+)
+const selectedRssCollector = computed(() =>
+  collectorList.value.find((item) => item.id === draft.engineId),
+)
 async function show() {
   await nextTick()
   panel.value?.showModal()
@@ -90,6 +148,7 @@ function detail(w: InstalledWebsite) {
   selectedId.value = w.id
   mode.value = 'detail'
   draft.interval = w.interval
+  draft.engineId = w.engine_id || 'httpx'
   draft.hotlist = hotlistDraft(w.hotlist)
   baseline.value = JSON.stringify(draft)
   error.value = ''
@@ -162,6 +221,7 @@ async function save() {
       draft.interval,
       selected.value.enabled,
       draft.hotlist ? hotlistInput(draft.hotlist) : undefined,
+      draft.engineId,
     )
     baseline.value = JSON.stringify(draft)
     error.value = ''
@@ -218,10 +278,10 @@ function remove() {
     '确认移除',
   )
 }
-function tasks() {
+function leaveTo(targetPath: string) {
   const navigate = () => {
     close()
-    emit('navigate', '/tasks')
+    emit('navigate', targetPath)
   }
   if (dirty.value)
     confirmAction(
@@ -232,6 +292,12 @@ function tasks() {
       '继续编辑',
     )
   else navigate()
+}
+function tasks() {
+  leaveTo('/tasks')
+}
+function openCollectors() {
+  leaveTo('/settings/collectors')
 }
 onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
 </script>
@@ -317,7 +383,10 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
           <p class="website-description">{{ websiteDefinition(w.adapterId)?.description }}</p>
           <div class="chip-line">
             <span class="plain-chip">{{ websiteDefinition(w.adapterId)?.sourceLabel }}</span
-            ><span class="plain-chip">内置适配</span>
+            ><span class="plain-chip">内置适配</span
+            ><span class="plain-chip"
+              >{{ engineShortLabel(w.engine_id) }}{{ !w.engine_available ? ' · 不可用' : '' }}</span
+            >
           </div>
           <dl class="website-card-facts">
             <div>
@@ -485,7 +554,37 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
             <p class="field-help">{{ definition.limits }}</p>
           </section>
           <section class="drawer-section">
-            <h3>采集配置</h3>
+            <div class="drawer-section-title">
+              <h3>采集配置</h3>
+              <button type="button" class="text-link" @click="openCollectors">
+                管理采集引擎<Icon name="arrow" :size="14" />
+              </button>
+            </div>
+            <label class="field-label" for="source-engine">采集引擎</label>
+            <AppSelect
+              id="source-engine"
+              v-model="draft.engineId"
+              aria-label="新帖采集引擎"
+              :options="rssEngineOptions"
+              :disabled="mutating"
+            />
+            <p class="field-help">切换采集引擎不影响去重账本、历史帖子与已建立的监控基线。</p>
+            <div
+              v-if="selectedRssCollector && !selectedRssCollector.available"
+              class="info-note"
+              role="status"
+            >
+              <Icon name="alert" :size="17" />
+              <p>
+                当前所选引擎「{{ engineLabel(draft.engineId) }}」不可用（{{
+                  engineStatusText(selectedRssCollector.status_code)
+                }}），新帖采集将暂停执行；请切换其他可用引擎，或
+                <button type="button" class="text-link" @click="openCollectors">
+                  前往采集引擎设置
+                </button>
+                重新启用。
+              </p>
+            </div>
             <label class="field-label" for="source-interval">共享采集间隔</label>
             <div class="unit-input">
               <input
@@ -518,7 +617,10 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
             v-if="selected.hotlist && draft.hotlist"
             v-model="draft.hotlist"
             :config="selected.hotlist"
+            :collectors="collectorList"
+            :rss-engine-id="draft.engineId"
             :disabled="mutating"
+            @open-collectors="openCollectors"
           />
           <WebsiteConnectionTest
             :key="selected.id"

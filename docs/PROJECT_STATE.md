@@ -1,37 +1,38 @@
 # 当前状态
 
-更新于 2026-12-02（Asia/Shanghai）。
+更新于 2026-12-06（Asia/Shanghai）。
 
 ## 开局
 
-正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前工作分支为 `after-0.9.3`（基于 `origin/main` `dd4df2d`，即已发布的 v0.9.3）。v0.9.3 发布提交、双架构镜像 digest 与附件校验见 [v0.9.3 发布记录](history/2026-12-01-v0.9.3发布.md)；更早版本见 [v0.9.1 发布记录](history/2026-11-12-v0.9.1发布.md)。
+正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前工作分支为 `feat/p0-collection-engines`（基于 `after-0.9.3` `9ba1a04` / v0.9.3 `dd4df2d`）。仓库仍保留未跟踪的 `assets/`（待审，勿改动/提交）。
 
 ## 计划位置
 
-M0–M4 完成；v0.8.0 运行中心、v0.9.0（设置六类、备份重构与自动备份、数据页内容上限、告警审查、运行中心美化与内容记录、换页不闪）、v0.9.1（内容上限即时执行、清理积压加速、热榜保持展开、启动崩溃竞态修复）、v0.9.2（采集稳定性与“下一轮”告警口径，main `16c3e2e`）、v0.9.3（单站点 TLS 异常隔离与恢复，main `dd4df2d`）均已发布。WebDAV 远程副本暂缓（用户 11-11）；备份第三期为升级前备份，见[方案](plans/2026-11-10-备份重构方案.md)顶部调整说明。运行中心阶段三的链接/ID 搜索与查不到说明经用户决定不做（11-12）。M5 真实 RSS、四渠道和恢复验收未完成。
+M0–M4 及 v0.9.0–v0.9.3 均已发布。**P0 多采集引擎（P0-A 至 P0-F）**已在本地 `feat/p0-collection-engines` 完成实现与离线自动验证：
 
-## 进行中
+- 统一采集引擎抽象层（`backend/seekbell/collectors/{base,httpx_engine,cloakbrowser_engine,flaresolverr_engine,manager}.py`），支持原生 HTTPX（默认内置）、外置 CloakBrowser（Playwright `1.65.3` Async CDP，连接独立 `cloakserve`）与外置 FlareSolverr（官方 HTTP API `/v1`）。
+- 数据库迁移 `0024_collection_engines`：新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 及探测/热榜诊断字段，保持 `sources`/`source_runs` 旧列与历史迁移测试兼容。
+- 业务与管理接口：`services/collectors.py`、`api/collectors.py`、动态组件版本检测、单任务统一超时预算、共享引擎并发门禁（保留 LINUX DO 站点请求预算与单次失败计数）、`StallWatch` 动态阈值、禁用被引用引擎受影响清单二次确认（不自动切回 HTTPX、不堆积失败记录/退避、重新启用自动恢复）。
+- 前端：系统设置新增第 7 项「采集引擎」（`#/settings/collectors`），网站抽屉支持新帖与热榜双引擎（含热榜“跟随新帖”），运行中心与问题详情展示实际引擎、HTTP 状态、分阶段耗时与条目数。
+- 镜像与文档：`Dockerfile` 仅增 `libatomic1`（不含本地 Chromium/Xvfb/GeoIP DB），新增 `docs/COLLECTION_ENGINES.md`，同步更新 `ARCHITECTURE.md`、`DECISIONS.md`、`README.md`。
 
-v0.9.3 已完成合并与自动发版（[Release v0.9.3](https://github.com/Aspeternity/seekbell/releases/tag/v0.9.3)，索引 digest `sha256:f16d5359977aaece3549dd2c8658cc606553acba6507895786c5b8e05e3b909f`），线上实机升级与 TLS 恢复效果仍待用户验证；0.9.0/0.9.1 界面用户亦未逐项复审。
+## 已知限制与未验证项
 
-另有未提交的 `assets/brand/` 图标（待审）。
+- 仅完成本地 `linux/amd64` 镜像构建与离线合成验证；`uv.lock` 已含 `playwright 1.65.3` / `greenlet 3.5.6` 的 `x86_64` 与 `aarch64` 预编译 wheel，但 `linux/arm64` 原生镜像构建与运行需在 CI 或 arm64 主机验证。
+- 尚未在真实目标网站（NodeSeek / LINUX DO）及真实长期运行的外部 `cloakserve` / `FlareSolverr` 容器上做长稳验收。
+- P1/P2（LET、补货/价格监控、自定义网页、自动故障切换、代理池、组件管理中心热更新）严格未提前开发。
 
 ## 下一步
 
-1. 用户实机升级 v0.9.3 后观察线上采集恢复情况，以及问题历史中 `connect_timeout` 与 `timeout` 的比例，判断线路还是论坛响应；0.9.x 之间无迁移（schema `0023`）可直接切换，0.8.x 升级前须先完整备份（回退唯一依据）。部署和真实发送需用户另行授权或亲自执行。
-2. WebDAV 远程副本（暂缓）：先出简短方案请用户确认细则（上传是否加密、配置位置与字段、NAS 保留份数、上传哪些类型、失败故障、从 NAS 恢复、测试连接），CI 用模拟 WebDAV 服务。
-3. 备份第三期升级前备份；程序日志待议；图标采用。
-4. 本地累积期间 CI 不运行：大改动后可在本机跑相关容器检查（`docker build -t seekbell:candidate .` 后 `python3 scripts/check_{container,backup_container,release_container,proxy_container}.py seekbell:candidate --revision $(git rev-parse HEAD)`）；本机全量后端可用 `uv run --frozen pytest -q -n auto`（约 22 秒）提前暴露时序问题。
+1. 用户审阅 `feat/p0-collection-engines` 改动、文档与镜像体积评估，决定是否开启外部实机联调、推送 PR 跑双架构 CI 或安排后续发版。
+2. 升级到 schema `0024_collection_engines` 前须完整备份；回退旧版需先恢复对应 `0023` 备份再启旧镜像。
+3. 其余待议项维持不变：WebDAV 远程副本（暂缓）、备份第三期升级前备份、程序日志、未跟踪 `assets/brand/` 图标。
 
 ## 授权
 
-12-01 授权的 0.9.3 发布已完成（GitHub noreply 身份提交与合并）；镜像由用户自行部署。后续改动先本地累积，发版时机与远程操作由用户另行授权。
+本次授权范围限于在本地 `feat/p0-collection-engines` 分支实施与验证 P0 多采集引擎；**未授权**合并 `main`、推送远端、发布镜像/Release、部署或真实外发消息。
 
 ## 按需读取
 
-- 备份：SPEC 6.5.3–6.5.5、BACKUP_RESTORE、ARCHITECTURE“备份重构第一期/第二期”“备份导入”、`backend/seekbell/{backup.py,services/backups.py,services/backup_schedule.py,api/backups.py}`、`frontend/src/{pages/BackupSettings.vue,components/BackupScheduleSettings.vue,components/BackupRestoreWizard.vue,backups.ts}`。
-- 设置：SPEC 6.5.2、UI_DESIGN“系统设置六类”、`frontend/src/settings.ts`、`api/settings.py`。
-- 数据页：SPEC 6.5.6、UI_DESIGN“数据页”、ARCHITECTURE“内容上限与自动回收”、`services/{retention,maintenance}.py`、`db/runtime.py`、`pages/RetentionSettings.vue`。
-- 告警：SPEC 6.5.7、ARCHITECTURE“告警审查”、UI_DESIGN“告警页（2026-11-11美化重构）”、`services/{alerts,stalls}.py`、`pages/AlertsSettings.vue`。
-- 运行中心与内容记录：UI_DESIGN“运行中心美化”、docs/plans/2026-11-09 方案、pages/{Operations,OperationsStatus,Content}.vue、services/{operations,fault_guide,alerts,runtime}.py。
-- 发布/实机：IMAGE_RELEASE 正式发布段、ROADMAP 当前阶段、ACCEPTANCE；图标见 `assets/brand/README.md`。
+- 多采集引擎：`docs/COLLECTION_ENGINES.md`、`ARCHITECTURE.md`“P0 多采集引擎架构”、`DECISIONS.md` 2026-12-06、`backend/seekbell/collectors/`、`services/{collectors,collection,hotlists,source_probe,operations,stalls}.py`、`api/{collectors,management}.py`、`frontend/src/{collectors.ts,pages/CollectorSettings.vue,pages/Websites.vue,components/WebsiteHotlistSettings.vue}`。
+- 备份/设置/告警/运行中心：见 `ARCHITECTURE.md` 各对应章节与 `README.md`。

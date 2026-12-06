@@ -84,6 +84,108 @@ SOURCE_GUIDES = {
         ACTION,
         None,
     ),
+    "engine_disabled": Guide(
+        "config",
+        "所选采集引擎已禁用",
+        ("管理员在系统设置中禁用了该外置采集引擎",),
+        (
+            "到系统设置 → 采集引擎重新启用该引擎，或在网站配置中切换为其他可用引擎",
+            "重新启用或切换引擎后，后台将自动恢复采集",
+        ),
+        ACTION,
+        RSS_TEST,
+    ),
+    "engine_not_configured": Guide(
+        "config",
+        "所选采集引擎未完成配置",
+        ("外置采集引擎缺少有效的服务地址或参数无效",),
+        (
+            "到系统设置 → 采集引擎补全服务地址并测试连接",
+            "或在网站配置中改用原生 HTTPX 引擎",
+        ),
+        ACTION,
+        RSS_TEST,
+    ),
+    "engine_unavailable": Guide(
+        "config",
+        "所选采集引擎不可用",
+        ("该采集引擎不受支持或当前运行环境未就绪",),
+        ("到系统设置 → 采集引擎检查引擎状态，或在网站配置中改用原生 HTTPX",),
+        ACTION,
+        RSS_TEST,
+    ),
+    "engine_unreachable": Guide(
+        "fetch",
+        "外置采集引擎服务不可达",
+        ("外置容器未启动、网络不通或服务地址端口有误",),
+        (
+            "检查外置采集服务容器状态与容器间网络连通性",
+            "到系统设置 → 采集引擎执行服务连接测试",
+        ),
+        AUTO,
+        RSS_TEST,
+    ),
+    "cdp_connect_failed": Guide(
+        "fetch",
+        "CloakBrowser CDP 连接失败",
+        ("cloakserve 未能启动浏览器实例或 CDP 协议握手失败", "外置服务返回了无效的 CDP 地址"),
+        (
+            "查看 CloakBrowser 容器日志确认浏览器与授权状态",
+            "到系统设置 → 采集引擎执行连接测试确认服务与内核版本",
+        ),
+        AUTO,
+        RSS_TEST,
+    ),
+    "browser_busy": Guide(
+        "fetch",
+        "外置浏览器任务繁忙",
+        ("当前并发任务已达到配置的最大任务并发上限",),
+        (
+            "等待当前浏览器任务完成，SeekBell 会自动重试",
+            "若外置服务与授权支持更高并发，可按需调整并发配置",
+        ),
+        AUTO,
+        RSS_TEST,
+    ),
+    "license_concurrency_limit": Guide(
+        "fetch",
+        "CloakBrowser 许可证并发受限",
+        ("当前 CloakBrowser 许可证的并发会话名额已被占满", "其他客户端正在占用同一授权名额"),
+        (
+            "确认 SeekBell 并发数与授权额度匹配（免费授权建议保持并发为 1）",
+            "检查是否有其他应用占用共享授权，等待会话释放后重试",
+        ),
+        ACTION,
+        RSS_TEST,
+    ),
+    "page_load_timeout": Guide(
+        "fetch",
+        "外置浏览器页面加载超时",
+        ("目标站点响应过慢或验证耗时超出采集总超时", "外置浏览器网络线路不稳定"),
+        (
+            "在系统设置 → 采集引擎确认采集总超时是否充足",
+            "用网站连接测试确认当前外置服务访问耗时",
+        ),
+        AUTO,
+        RSS_TEST,
+    ),
+    "engine_response_error": Guide(
+        "fetch",
+        "外置采集服务返回异常响应",
+        ("外置服务内部处理失败或返回了非预期结果",),
+        ("检查外置服务日志并在系统设置 → 采集引擎重新测试连接",),
+        AUTO,
+        RSS_TEST,
+    ),
+    "invalid_json": _parse("返回的不是有效 JSON 内容"),
+    "task_cancelled": Guide(
+        "fetch",
+        "采集任务已取消",
+        ("后台正在停止或该次采集被主动中止",),
+        ("无需处理，服务正常运行后会自动继续调度",),
+        AUTO,
+        None,
+    ),
 }
 
 TARGET_CONFIG = ("令牌、地址或接收者配置有误", "消息内容不符合对方要求")

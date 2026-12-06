@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { engineErrorText, isConfigBlockedCode } from '../collectors'
 import AppSelect from './AppSelect.vue'
 import Icon from './Icon.vue'
 import ReadRegion from './ReadRegion.vue'
@@ -310,11 +311,25 @@ await untilShown(
                 <span v-else-if="snapshot.error_code === 'http_429'"
                   >来源请求受限（429），正在等待允许重试。</span
                 >
-                <span>预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。</span>
+                <span
+                  v-else-if="snapshot.error_code && snapshot.error_code !== 'source_unavailable'"
+                >
+                  {{ engineErrorText(snapshot.error_code) }}
+                </span>
+                <span v-if="!isConfigBlockedCode(snapshot.error_code)">
+                  预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。
+                </span>
                 <span v-if="snapshot.fetched_at"
                   >上次成功获取：{{ stamp(snapshot.fetched_at) }}。</span
                 >
-                <button class="text-link" @click="follow">重试</button>
+                <button
+                  v-if="isConfigBlockedCode(snapshot.error_code)"
+                  class="text-link"
+                  @click="emit('navigate', '/settings/collectors')"
+                >
+                  采集引擎设置
+                </button>
+                <button v-else class="text-link" @click="follow">重试</button>
               </p>
               <ol v-if="items.length" class="hotlist-list">
                 <li v-for="item in items" :key="item.id">

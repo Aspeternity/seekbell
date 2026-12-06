@@ -6,6 +6,8 @@ import time
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from seekbell.collectors.base import ENGINE_LABELS
+from seekbell.collectors.manager import snapshot_engine
 from seekbell.db.models import (
     Source,
     SourceProbe,
@@ -16,6 +18,7 @@ from seekbell.db.models import (
 from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.delivery import SourcePolicy
 from seekbell.domain.errors import SourceDeferred, SourceFailure
+from seekbell.services.collectors import website_engine_settings
 from seekbell.services.request_budget import (
     MANUAL_RETRY_GAP,
     MAX_RETRY_AFTER,
@@ -36,6 +39,7 @@ class ProbeConflict(Exception):
 def probe_view(probe):
     if probe is None:
         return None
+    engine_id = probe.engine_id or "httpx"
     return {
         "started_at": probe.started_at,
         "finished_at": probe.finished_at,
@@ -43,6 +47,12 @@ def probe_view(probe):
         "status": probe.status,
         "code": probe.code,
         "item_count": probe.item_count,
+        "engine_id": engine_id,
+        "engine_label": ENGINE_LABELS.get(engine_id, engine_id),
+        "duration_ms": probe.duration_ms,
+        "connect_ms": probe.connect_ms,
+        "page_ms": probe.page_ms,
+        "http_status": probe.http_status,
     }
 
 
@@ -135,6 +145,13 @@ def reserve(engine, source_id, at):
             elif probe and probe.status == "failure" and probe.code:
                 reason = f"最近连接测试失败（{probe.code}），来源正在退避"
             raise ProbeConflict(f"{reason}；约 {math.ceil(delay)} 秒后可再次测试。", delay)
+        rss_engine_id, _ = website_engine_settings(session, source.website_id)
+        engine_snap = snapshot_engine(session, rss_engine_id)
+        if not engine_snap.available:
+            raise ProbeConflict(
+                f"当前所选采集引擎（{ENGINE_LABELS.get(rss_engine_id, rss_engine_id)}）不可用"
+                f"（{engine_snap.blocked_reason or '未配置'}），请先到系统设置 → 采集引擎检查。"
+            )
         if probe is None:
             probe = SourceProbe(source_id=source_id)
             session.add(probe)
@@ -142,10 +159,12 @@ def reserve(engine, source_id, at):
         probe.started_at, probe.finished_at = at, None
         probe.next_attempt_at = at + cooldown
         probe.status, probe.code, probe.item_count = "unknown", "check_not_completed", None
-        return source.website_id, source.url
+        probe.engine_id = engine_snap.engine_id
+        probe.duration_ms = probe.connect_ms = probe.page_ms = probe.http_status = None
+        return source.website_id, source.url, engine_snap
 
 
-def finish(engine, source_id, at, *, count=None, error=None):
+def finish(engine, source_id, at, *, count=None, error=None, metrics=None):
     with write_session(engine) as session:
         source = session.get(Source, source_id)
         probe = session.get(SourceProbe, source_id)
@@ -153,8 +172,24 @@ def finish(engine, source_id, at, *, count=None, error=None):
         cooldown = MANUAL_RETRY_GAP if linuxdo else TEST_COOLDOWN_SECONDS
         probe.finished_at = at
         probe.next_attempt_at = max(probe.next_attempt_at, at + cooldown)
+        if metrics:
+            probe.engine_id = metrics.get("engine_id") or probe.engine_id or "httpx"
+            probe.duration_ms = metrics.get("duration_ms")
+            probe.connect_ms = metrics.get("connect_ms")
+            probe.page_ms = metrics.get("page_ms")
+            probe.http_status = metrics.get("http_status")
         if error:
             probe.status, probe.code, probe.item_count = "failure", error.code, None
+            if error.engine:
+                probe.engine_id = error.engine
+            if error.duration_ms is not None:
+                probe.duration_ms = error.duration_ms
+            if error.connect_ms is not None:
+                probe.connect_ms = error.connect_ms
+            if error.page_ms is not None:
+                probe.page_ms = error.page_ms
+            if error.http_status is not None:
+                probe.http_status = error.http_status
             if linuxdo:
                 row = session.get(WebsiteRequestState, "linuxdo")
                 if error.retry_after:
@@ -197,17 +232,19 @@ async def check(runner):
     if runner._lock.locked():
         raise ProbeConflict("来源正在采集或测试，请稍后重试。")
     async with runner._lock:
-        website_id, url = await database_call(
+        website_id, url, engine_snap = await database_call(
             reserve, runner.engine, runner.source_id, runner.clock()
         )
         try:
             adapter = BUILTIN_ADAPTERS.get(website_id)
             if adapter is None or url != adapter.rss_url:
-                raise SourceFailure("unsupported_source")
-            batch = (
-                await runner.fetch_batch(adapter, manual=True)
+                raise SourceFailure("unsupported_source", engine=engine_snap.engine_id)
+            batch, metrics = (
+                await runner.fetch_batch_with_metrics(
+                    adapter, manual=True, engine_snapshot=engine_snap
+                )
                 if website_id == "linuxdo"
-                else await runner.fetch_batch(adapter)
+                else await runner.fetch_batch_with_metrics(adapter, engine_snapshot=engine_snap)
             )
         except SourceDeferred as error:
             return await database_call(
@@ -218,5 +255,10 @@ async def check(runner):
                 finish, runner.engine, runner.source_id, runner.clock(), error=error
             )
         return await database_call(
-            finish, runner.engine, runner.source_id, runner.clock(), count=len(batch.posts)
+            finish,
+            runner.engine,
+            runner.source_id,
+            runner.clock(),
+            count=len(batch.posts),
+            metrics=metrics,
         )
