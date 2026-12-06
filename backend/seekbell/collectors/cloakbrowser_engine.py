@@ -6,7 +6,9 @@ import asyncio
 import ipaddress
 import json
 import logging
+import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from urllib.parse import urlsplit
@@ -40,7 +42,11 @@ logger = logging.getLogger(__name__)
 
 MAX_DISCOVERY_BYTES = 64 * 1024
 DEFAULT_QUEUE_WAIT = 2.0
-BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
+ALLOWED_SUBRESOURCE_TYPES = frozenset({"document", "stylesheet", "script", "xhr", "fetch"})
+CHALLENGE_SUBRESOURCE_HOSTS = frozenset({"challenges.cloudflare.com"})
+CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+NUMERIC_HOST_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
+MULTI_PART_TLDS = frozenset({"eu.org", "co.uk", "org.uk", "com.cn", "net.cn", "org.cn"})
 LICENSE_LIMIT_MARKERS = (
     "session limit",
     "concurrent",
@@ -56,20 +62,63 @@ def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
+def _base_domain(hostname: str) -> str:
+    host = hostname.strip().lower().rstrip(".")
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    tail2 = ".".join(parts[-2:])
+    if tail2 in MULTI_PART_TLDS and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def _parse_ip_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    raw = host.strip("[]")
+    try:
+        ip = ipaddress.ip_address(raw)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        return ip
+    except ValueError:
+        pass
+    # Catch integer / hex / octal IPv4 obfuscation (e.g., 2130706433, 0x7f000001, 0177.0.0.1).
+    labels = raw.split(".")
+    if labels and len(labels) <= 4 and all(NUMERIC_HOST_LABEL_RE.match(p) for p in labels):
+        try:
+            values = [int(p, 0) for p in labels]
+        except ValueError:
+            return ipaddress.ip_address("127.0.0.1")
+        if len(values) == 1 and 0 <= values[0] <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(values[0])
+        if len(values) == 4 and all(0 <= v <= 255 for v in values):
+            return ipaddress.IPv4Address(
+                (values[0] << 24) | (values[1] << 16) | (values[2] << 8) | values[3]
+            )
+        # Non-standard 2/3-part numeric IP (e.g., 127.1): treat conservatively as local/blocked.
+        return ipaddress.ip_address("127.0.0.1")
+    return None
+
+
 def _is_private_or_local_host(hostname: str) -> bool:
     host = hostname.strip().lower().rstrip(".")
     if not host:
         return True
+    # Single-label hostnames (e.g. localhost, cloakbrowser, metadata) are always internal.
+    if "." not in host:
+        return True
     if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(
-        (".local", ".internal", ".localhost")
+        (".local", ".internal", ".localhost", ".localdomain", ".home.arpa")
     ):
         return True
-    try:
-        ip = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
+    ip = _parse_ip_address(host)
+    if ip is None:
         return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NETWORK:
+        return True
     return bool(
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast
@@ -134,6 +183,34 @@ async def _default_playwright_start():
     return await manager.start()
 
 
+async def _await_shielded(task: asyncio.Task, max_wait: float) -> bool:
+    """Wait for `task` to finish (up to `max_wait`), even if caller receives CancelledError.
+
+    Returns True if caller was cancelled while waiting.
+    """
+    cancelled = False
+    end = time.monotonic() + max(0.05, max_wait)
+    while not task.done():
+        left = end - time.monotonic()
+        if left <= 0:
+            task.cancel()
+            with suppress(BaseException):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=left)
+        except TimeoutError:
+            task.cancel()
+            with suppress(BaseException):
+                await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+            break
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            break
+    return cancelled
+
+
 class CloakBrowserEngine(CollectionEngine):
     """Connects to an external cloakserve CDP endpoint with isolated temporary contexts."""
 
@@ -163,8 +240,8 @@ class CloakBrowserEngine(CollectionEngine):
         self._playwright_factory = playwright_factory or _default_playwright_start
         self._playwright = None
         self._pw_lock = asyncio.Lock()
-        self._cond = asyncio.Condition()
         self._active = 0
+        self._waiters: deque[asyncio.Future[None]] = deque()
         self._closed = False
         self._queue_wait_timeout = queue_wait_timeout
         self._cleanup_grace = cleanup_grace
@@ -191,104 +268,193 @@ class CloakBrowserEngine(CollectionEngine):
         fetch_timeout = max(10, min(120, fetch_timeout))
         return float(fetch_timeout) + self._cleanup_grace + OUTER_TIMEOUT_SLACK
 
-    async def _ensure_playwright(self):
+    def _classify_browser_error(
+        self,
+        error: Exception,
+        *,
+        phase: str,
+        started: float,
+        connect_ms: int | None = None,
+        page_started: float | None = None,
+    ) -> SourceFailure:
+        total_ms = max(0, int((time.monotonic() - started) * 1000))
+        page_ms = (
+            max(0, int((time.monotonic() - page_started) * 1000))
+            if page_started is not None
+            else None
+        )
+        text = str(error).lower()
+        if _looks_like_license_error(text):
+            code = "license_concurrency_limit"
+        elif isinstance(error, TimeoutError) or "timeout" in text:
+            code = "engine_unreachable" if phase == "connect" else "page_load_timeout"
+        else:
+            code = "cdp_connect_failed"
+        return SourceFailure(
+            code,
+            engine=self.id,
+            duration_ms=total_ms,
+            connect_ms=connect_ms,
+            page_ms=page_ms,
+        )
+
+    async def _ensure_playwright(self, connect_deadline: float, started: float):
         if self._playwright is not None:
             return self._playwright
-        async with self._pw_lock:
-            if self._closed:
-                raise SourceFailure("task_cancelled", engine=self.id)
-            if self._playwright is None:
-                self._playwright = await self._playwright_factory()
-            return self._playwright
-
-    async def _acquire_slot(self, max_concurrency: int, wait_budget: float, started: float) -> None:
-        deadline = time.monotonic() + max(0.0, wait_budget)
-        async with self._cond:
-            while self._active >= max_concurrency:
-                if self._closed:
-                    raise SourceFailure("task_cancelled", engine=self.id)
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise SourceFailure(
-                        "browser_busy",
-                        engine=self.id,
-                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                    )
-                try:
-                    await asyncio.wait_for(self._cond.wait(), timeout=left)
-                except TimeoutError:
-                    raise SourceFailure(
-                        "browser_busy",
-                        engine=self.id,
-                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                    ) from None
-            self._active += 1
-
-    async def _release_slot(self) -> None:
-        async with self._cond:
-            self._active = max(0, self._active - 1)
-            self._cond.notify(1)
-
-    async def _probe_root(self, cdp_url: str, timeout: float) -> dict | None:
-        """Non-destructive cloakserve GET /: inspect status without launching Chrome."""
+        left = _remaining(connect_deadline)
+        if left <= 0:
+            raise SourceFailure(
+                "engine_unreachable",
+                engine=self.id,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+            )
         try:
-            async with self._http.stream(
-                "GET",
-                cdp_url + "/",
-                timeout=httpx.Timeout(timeout, connect=timeout),
-                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-            ) as response:
-                if response.status_code != 200:
-                    return None
-                return await _read_bounded_json(response)
-        except Exception:
-            return None
-
-    async def _discover_cdp(
-        self, cdp_url: str, *, geoip: bool, timeout: float, started: float
-    ) -> tuple[str, str | None]:
-        """Call /json/version (with ?geoip=true per official cloakserve protocol)."""
-        url = f"{cdp_url}/json/version" + ("?geoip=true" if geoip else "")
-        try:
-            async with self._http.stream(
-                "GET",
-                url,
-                timeout=httpx.Timeout(timeout, connect=timeout),
-                headers={"Accept": "application/json", "Accept-Encoding": "identity"},
-            ) as response:
-                elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-                if response.status_code != 200:
-                    if response.is_stream_consumed:
-                        text_body = response.content[:4096].decode("utf-8", errors="ignore")
-                    else:
-                        sample = bytearray()
-                        async for chunk in response.aiter_raw(chunk_size=4096):
-                            sample.extend(chunk[: 4096 - len(sample)])
-                            if len(sample) >= 4096:
-                                break
-                        text_body = sample.decode("utf-8", errors="ignore")
-                    code = (
-                        "license_concurrency_limit"
-                        if response.status_code in (402, 429, 502, 503)
-                        and _looks_like_license_error(text_body)
-                        else "cdp_connect_failed"
-                    )
-                    raise SourceFailure(
-                        code,
-                        engine=self.id,
-                        http_status=response.status_code,
-                        duration_ms=elapsed_ms,
-                    )
-                payload = await _read_bounded_json(response)
-        except SourceFailure:
-            raise
-        except (httpx.TimeoutException, httpx.HTTPError):
+            await asyncio.wait_for(self._pw_lock.acquire(), timeout=max(0.05, left))
+        except TimeoutError:
             raise SourceFailure(
                 "engine_unreachable",
                 engine=self.id,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
             ) from None
-        except (ValueError, UnicodeDecodeError):
+        try:
+            if self._closed:
+                raise SourceFailure("task_cancelled", engine=self.id)
+            if self._playwright is None:
+                left = _remaining(connect_deadline)
+                if left <= 0:
+                    raise SourceFailure(
+                        "engine_unreachable",
+                        engine=self.id,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                    )
+                try:
+                    self._playwright = await asyncio.wait_for(
+                        self._playwright_factory(), timeout=max(0.05, left)
+                    )
+                except SourceFailure:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    raise self._classify_browser_error(
+                        error, phase="connect", started=started
+                    ) from None
+            return self._playwright
+        finally:
+            self._pw_lock.release()
+
+    async def _acquire_slot(self, max_concurrency: int, wait_budget: float, started: float) -> None:
+        wait_deadline = time.monotonic() + max(0.0, wait_budget)
+        loop = asyncio.get_running_loop()
+        while self._active >= max_concurrency:
+            if self._closed:
+                raise SourceFailure("task_cancelled", engine=self.id)
+            left = wait_deadline - time.monotonic()
+            if left <= 0:
+                raise SourceFailure(
+                    "browser_busy",
+                    engine=self.id,
+                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                )
+            waiter: asyncio.Future[None] = loop.create_future()
+            self._waiters.append(waiter)
+            try:
+                await asyncio.wait_for(waiter, timeout=left)
+            except TimeoutError:
+                raise SourceFailure(
+                    "browser_busy",
+                    engine=self.id,
+                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                ) from None
+            finally:
+                with suppress(ValueError):
+                    self._waiters.remove(waiter)
+        if self._closed:
+            raise SourceFailure("task_cancelled", engine=self.id)
+        self._active += 1
+
+    def _release_slot(self) -> None:
+        """Synchronous, uncancellable slot release called strictly after cleanup finishes."""
+        self._active = max(0, self._active - 1)
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                break
+
+    async def _probe_root(self, cdp_url: str, timeout: float) -> dict | None:
+        """Non-destructive cloakserve GET /: inspect status without launching Chrome."""
+        if timeout <= 0:
+            return None
+        try:
+            async with asyncio.timeout(max(0.1, timeout)):
+                async with self._http.stream(
+                    "GET",
+                    cdp_url + "/",
+                    timeout=httpx.Timeout(timeout, connect=timeout),
+                    headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                ) as response:
+                    if response.status_code != 200:
+                        return None
+                    return await _read_bounded_json(response)
+        except Exception:
+            return None
+
+    async def _discover_cdp(
+        self, cdp_url: str, *, geoip: bool, connect_deadline: float, started: float
+    ) -> tuple[str, str | None]:
+        """Call /json/version (with ?geoip=true per official cloakserve protocol)."""
+        left = _remaining(connect_deadline)
+        if left <= 0:
+            raise SourceFailure(
+                "engine_unreachable",
+                engine=self.id,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+            )
+        url = f"{cdp_url}/json/version" + ("?geoip=true" if geoip else "")
+        try:
+            async with asyncio.timeout(max(0.05, left)):
+                async with self._http.stream(
+                    "GET",
+                    url,
+                    timeout=httpx.Timeout(left, connect=left),
+                    headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                ) as response:
+                    elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
+                    if response.status_code != 200:
+                        if response.is_stream_consumed:
+                            text_body = response.content[:4096].decode("utf-8", errors="ignore")
+                        else:
+                            sample = bytearray()
+                            async for chunk in response.aiter_raw(chunk_size=4096):
+                                sample.extend(chunk[: 4096 - len(sample)])
+                                if len(sample) >= 4096:
+                                    break
+                            text_body = sample.decode("utf-8", errors="ignore")
+                        code = (
+                            "license_concurrency_limit"
+                            if response.status_code in (402, 429, 502, 503)
+                            and _looks_like_license_error(text_body)
+                            else "cdp_connect_failed"
+                        )
+                        raise SourceFailure(
+                            code,
+                            engine=self.id,
+                            http_status=response.status_code,
+                            duration_ms=elapsed_ms,
+                        )
+                    payload = await _read_bounded_json(response)
+        except SourceFailure:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except (TimeoutError, httpx.TimeoutException, httpx.HTTPError, OSError):
+            raise SourceFailure(
+                "engine_unreachable",
+                engine=self.id,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+            ) from None
+        except Exception:
             raise SourceFailure(
                 "cdp_connect_failed",
                 engine=self.id,
@@ -308,35 +474,27 @@ class CloakBrowserEngine(CollectionEngine):
             self.last_browser_version = browser_ver
         return ws_url, browser_ver
 
-    async def _connect_cdp(self, ws_url: str, timeout: float, started: float):
-        pw = await self._ensure_playwright()
-        timeout_ms = max(500, int(timeout * 1000))
-        try:
-            return await asyncio.wait_for(
-                pw.chromium.connect_over_cdp(ws_url, timeout=timeout_ms),
-                timeout=max(0.5, timeout + 1.0),
-            )
-        except TimeoutError:
+    async def _connect_cdp(self, ws_url: str, connect_deadline: float, started: float):
+        pw = await self._ensure_playwright(connect_deadline, started)
+        left = _remaining(connect_deadline)
+        if left <= 0:
             raise SourceFailure(
                 "engine_unreachable",
                 engine=self.id,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-            ) from None
+            )
+        timeout_ms = max(200, int(left * 1000))
+        try:
+            return await asyncio.wait_for(
+                pw.chromium.connect_over_cdp(ws_url, timeout=timeout_ms),
+                timeout=max(0.05, left),
+            )
+        except SourceFailure:
+            raise
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            text = str(error)
-            if _looks_like_license_error(text):
-                code = "license_concurrency_limit"
-            elif "timeout" in text.lower():
-                code = "engine_unreachable"
-            else:
-                code = "cdp_connect_failed"
-            raise SourceFailure(
-                code,
-                engine=self.id,
-                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-            ) from None
+            raise self._classify_browser_error(error, phase="connect", started=started) from None
 
     def _route_allowed(self, target_url: str, req_url: str, *, is_nav: bool, res_type: str) -> bool:
         target = urlsplit(target_url)
@@ -345,18 +503,32 @@ class CloakBrowserEngine(CollectionEngine):
             return False
         if current.scheme not in ("http", "https"):
             return False
-        if not current.hostname:
+        if not current.hostname or current.username is not None or current.password is not None:
             return False
+        target_host = (target.hostname or "").lower().rstrip(".")
+        current_host = current.hostname.lower().rstrip(".")
+        target_port = target.port or (443 if target.scheme == "https" else 80)
+        current_port = current.port or (443 if current.scheme == "https" else 80)
         if is_nav:
             return (
                 current.scheme == target.scheme
-                and current.hostname.lower() == (target.hostname or "").lower()
-                and (current.port or (443 if current.scheme == "https" else 80))
-                == (target.port or (443 if target.scheme == "https" else 80))
+                and current_host == target_host
+                and current_port == target_port
             )
-        if res_type in BLOCKED_RESOURCE_TYPES:
+        if res_type not in ALLOWED_SUBRESOURCE_TYPES:
             return False
-        return self._allow_local_targets or not _is_private_or_local_host(current.hostname)
+        if not self._allow_local_targets and _is_private_or_local_host(current_host):
+            return False
+        if (
+            self._allow_local_targets
+            and current_host == target_host
+            and current_port == target_port
+        ):
+            return True
+        if current_host in CHALLENGE_SUBRESOURCE_HOSTS and current_port == 443:
+            return True
+        base = _base_domain(target_host)
+        return current_host in (target_host, base) or current_host.endswith("." + base)
 
     async def fetch(self, request: FetchRequest, config: Mapping | None) -> FetchResult:
         started = time.monotonic()
@@ -376,8 +548,10 @@ class CloakBrowserEngine(CollectionEngine):
         await self._acquire_slot(max_concurrency, wait_budget, started)
 
         browser = context = page = cdp = None
+        popup_tasks: set[asyncio.Task] = set()
         connect_ms: int | None = None
         page_ms: int | None = None
+        page_started: float | None = None
         try:
             left = _remaining(deadline)
             if left <= 0:
@@ -387,50 +561,97 @@ class CloakBrowserEngine(CollectionEngine):
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 )
             connect_started = time.monotonic()
-            connect_budget = min(connect_timeout, left)
+            # Discovery, Playwright startup, and CDP handshake share ONE strict connect deadline.
+            connect_deadline = min(deadline, connect_started + connect_timeout)
             ws_url, _ = await self._discover_cdp(
-                cdp_url, geoip=geoip, timeout=connect_budget, started=started
+                cdp_url, geoip=geoip, connect_deadline=connect_deadline, started=started
             )
-            left = _remaining(deadline)
-            if left <= 0:
-                raise SourceFailure(
-                    "engine_unreachable",
-                    engine=self.id,
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                )
-            browser = await self._connect_cdp(ws_url, min(connect_timeout, left), started)
+            browser = await self._connect_cdp(ws_url, connect_deadline, started)
             connect_ms = max(0, int((time.monotonic() - connect_started) * 1000))
 
             page_started = time.monotonic()
-            context = await browser.new_context(
-                ignore_https_errors=False,
-                service_workers="block",
-            )
-            page = await context.new_page()
-
-            async def handle_route(route):
-                req = route.request
-                allowed = self._route_allowed(
-                    request.url,
-                    req.url,
-                    is_nav=req.is_navigation_request(),
-                    res_type=req.resource_type,
+            try:
+                context = await browser.new_context(
+                    ignore_https_errors=False,
+                    service_workers="block",
                 )
-                if allowed:
-                    await route.continue_()
-                else:
-                    await route.abort("blockedbyclient")
+                if hasattr(context, "on"):
 
-            await page.route("**/*", handle_route)
+                    def _on_popup(popup_page):
+                        async def _close_popup():
+                            with suppress(Exception):
+                                await popup_page.close()
 
-            # Enforce max_bytes via CDP events before response.body() loads data into Python.
+                        t = asyncio.create_task(_close_popup())
+                        popup_tasks.add(t)
+                        t.add_done_callback(popup_tasks.discard)
+
+                    context.on("page", _on_popup)
+
+                async def handle_route(route):
+                    req = route.request
+                    allowed = self._route_allowed(
+                        request.url,
+                        req.url,
+                        is_nav=req.is_navigation_request(),
+                        res_type=req.resource_type,
+                    )
+                    with suppress(Exception):
+                        if allowed:
+                            await route.continue_()
+                        else:
+                            await route.abort("blockedbyclient")
+
+                if hasattr(context, "route"):
+                    await context.route("**/*", handle_route)
+                page = await context.new_page()
+                if not hasattr(context, "route") and hasattr(page, "route"):
+                    await page.route("**/*", handle_route)
+            except SourceFailure:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                raise self._classify_browser_error(
+                    error,
+                    phase="page",
+                    started=started,
+                    connect_ms=connect_ms,
+                    page_started=page_started,
+                ) from None
+
+            # Enforce max_bytes and redirect host safety via CDP events before body() reads memory.
             oversize = asyncio.Event()
+            unsafe_redirect = asyncio.Event()
             doc_request_id: list[str | None] = [None]
             received_bytes = [0]
 
             if hasattr(context, "new_cdp_session"):
-                cdp = await context.new_cdp_session(page)
-                await cdp.send("Network.enable")
+                try:
+                    cdp = await context.new_cdp_session(page)
+                    await cdp.send("Network.enable")
+                except SourceFailure:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    raise self._classify_browser_error(
+                        error,
+                        phase="page",
+                        started=started,
+                        connect_ms=connect_ms,
+                        page_started=page_started,
+                    ) from None
+
+                def on_request_will_be_sent(params):
+                    if params.get("type") != "Document":
+                        return
+                    if params.get("redirectResponse"):
+                        target_hop = (params.get("request") or {}).get("url") or ""
+                        if not self._route_allowed(
+                            request.url, target_hop, is_nav=True, res_type="document"
+                        ):
+                            unsafe_redirect.set()
 
                 def on_response_received(params):
                     if params.get("type") != "Document":
@@ -459,6 +680,7 @@ class CloakBrowserEngine(CollectionEngine):
                     if received_bytes[0] > request.max_bytes:
                         oversize.set()
 
+                cdp.on("Network.requestWillBeSent", on_request_will_be_sent)
                 cdp.on("Network.responseReceived", on_response_received)
                 cdp.on("Network.dataReceived", on_data_received)
 
@@ -479,16 +701,22 @@ class CloakBrowserEngine(CollectionEngine):
                 )
             )
             oversize_task = asyncio.create_task(oversize.wait())
+            redirect_task = asyncio.create_task(unsafe_redirect.wait())
+            all_tasks = (goto_task, oversize_task, redirect_task)
             try:
-                done, pending = await asyncio.wait(
-                    {goto_task, oversize_task},
-                    timeout=left + 0.5,
+                done, _ = await asyncio.wait(
+                    set(all_tasks),
+                    timeout=left + 0.25,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                if unsafe_redirect.is_set():
+                    raise SourceFailure(
+                        "http_302",
+                        engine=self.id,
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    )
                 if oversize.is_set():
                     raise SourceFailure(
                         "response_too_large",
@@ -511,22 +739,29 @@ class CloakBrowserEngine(CollectionEngine):
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                page_ms = max(0, int((time.monotonic() - page_started) * 1000))
-                total_ms = max(0, int((time.monotonic() - started) * 1000))
-                text = str(error).lower()
-                if "timeout" in text:
-                    code = "page_load_timeout"
-                elif _looks_like_license_error(text):
-                    code = "license_concurrency_limit"
-                else:
-                    code = "cdp_connect_failed"
-                raise SourceFailure(
-                    code,
-                    engine=self.id,
-                    duration_ms=total_ms,
+                raise self._classify_browser_error(
+                    error,
+                    phase="page",
+                    started=started,
                     connect_ms=connect_ms,
-                    page_ms=page_ms,
+                    page_started=page_started,
                 ) from None
+            finally:
+                # Guarantee child tasks are cancelled and reaped even on outer CancelledError.
+                pending_children = [t for t in all_tasks if not t.done()]
+                for child in pending_children:
+                    child.cancel()
+                if pending_children:
+
+                    async def _reap_pending() -> None:
+                        await asyncio.gather(*pending_children, return_exceptions=True)
+
+                    reap = asyncio.create_task(_reap_pending())
+                    await _await_shielded(reap, min(1.0, self._cleanup_grace))
+                for child in all_tasks:
+                    if child.done() and not child.cancelled():
+                        with suppress(Exception):
+                            child.exception()
 
             if response is None:
                 raise SourceFailure(
@@ -537,22 +772,57 @@ class CloakBrowserEngine(CollectionEngine):
                     page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                 )
 
+            # Check both final URL and any recorded redirect hops.
+            hop = getattr(getattr(response, "request", None), "redirected_from", None)
+            while hop is not None:
+                hop_url = getattr(hop, "url", "")
+                if hop_url and not self._route_allowed(
+                    request.url, hop_url, is_nav=True, res_type="document"
+                ):
+                    raise SourceFailure(
+                        "http_302",
+                        engine=self.id,
+                        http_status=int(getattr(response, "status", 302)),
+                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        connect_ms=connect_ms,
+                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    )
+                hop = getattr(hop, "redirected_from", None)
+
             final_url = getattr(response, "url", request.url) or request.url
-            if not self._route_allowed(request.url, final_url, is_nav=True, res_type="document"):
+            if unsafe_redirect.is_set() or not self._route_allowed(
+                request.url, final_url, is_nav=True, res_type="document"
+            ):
                 raise SourceFailure(
                     "http_302",
                     engine=self.id,
-                    http_status=response.status,
+                    http_status=int(getattr(response, "status", 302)),
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                     connect_ms=connect_ms,
                     page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                 )
 
-            raw_headers = (
-                await response.all_headers()
-                if hasattr(response, "all_headers")
-                else (response.headers or {})
-            )
+            try:
+                raw_headers = (
+                    await asyncio.wait_for(
+                        response.all_headers(), timeout=max(0.2, _remaining(deadline))
+                    )
+                    if hasattr(response, "all_headers")
+                    else (response.headers or {})
+                )
+            except SourceFailure:
+                raise
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                raise self._classify_browser_error(
+                    error,
+                    phase="page",
+                    started=started,
+                    connect_ms=connect_ms,
+                    page_started=page_started,
+                ) from None
+
             headers = extract_headers(raw_headers)
             status = int(response.status)
             retry_after = retry_after_seconds(headers.get("retry-after"), self.clock())
@@ -604,7 +874,11 @@ class CloakBrowserEngine(CollectionEngine):
                     page_ms=page_ms,
                 )
             try:
-                body = await asyncio.wait_for(response.body(), timeout=max(0.5, left))
+                body = await asyncio.wait_for(response.body(), timeout=max(0.2, left))
+            except SourceFailure:
+                raise
+            except asyncio.CancelledError:
+                raise
             except TimeoutError:
                 raise SourceFailure(
                     "page_load_timeout",
@@ -613,6 +887,14 @@ class CloakBrowserEngine(CollectionEngine):
                     duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                     connect_ms=connect_ms,
                     page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                ) from None
+            except Exception as error:
+                raise self._classify_browser_error(
+                    error,
+                    phase="page",
+                    started=started,
+                    connect_ms=connect_ms,
+                    page_started=page_started,
                 ) from None
 
             page_ms = max(0, int((time.monotonic() - page_started) * 1000))
@@ -648,8 +930,11 @@ class CloakBrowserEngine(CollectionEngine):
                 page_ms=page_ms,
             )
         finally:
-            await self._cleanup(cdp, page, context, browser)
-            await self._release_slot()
+            try:
+                await self._cleanup(cdp, page, context, browser, popup_tasks=popup_tasks)
+            finally:
+                # Synchronous release guarantees zero slot leaks and always runs AFTER cleanup.
+                self._release_slot()
 
     def _validate_body(
         self,
@@ -717,8 +1002,10 @@ class CloakBrowserEngine(CollectionEngine):
             return unwrapped
         return body
 
-    async def _cleanup(self, cdp, page, context, browser) -> None:
+    async def _cleanup(self, cdp, page, context, browser, *, popup_tasks=None) -> None:
         async def _close_all():
+            if popup_tasks:
+                await asyncio.gather(*list(popup_tasks), return_exceptions=True)
             if cdp is not None:
                 with suppress(Exception):
                     await cdp.detach()
@@ -734,8 +1021,8 @@ class CloakBrowserEngine(CollectionEngine):
                 with suppress(Exception):
                     await browser.close()
 
-        with suppress(Exception, asyncio.CancelledError):
-            await asyncio.shield(asyncio.wait_for(_close_all(), timeout=self._cleanup_grace))
+        cleanup_task = asyncio.create_task(_close_all())
+        await _await_shielded(cleanup_task, self._cleanup_grace)
 
     async def check(self, config: Mapping | None) -> EngineCheckResult:
         started = time.monotonic()
@@ -768,13 +1055,14 @@ class CloakBrowserEngine(CollectionEngine):
             if isinstance(procs, dict) and "__default__" in procs:
                 was_running = True
 
-        # Step 2: /json/version (with ?geoip=true when configured) + CDP handshake check.
+        # Step 2: /json/version + Playwright startup + CDP handshake share ONE connect deadline.
+        connect_deadline = time.monotonic() + connect_timeout
         browser = None
         try:
             ws_url, browser_version = await self._discover_cdp(
-                cdp_url, geoip=geoip, timeout=connect_timeout, started=started
+                cdp_url, geoip=geoip, connect_deadline=connect_deadline, started=started
             )
-            browser = await self._connect_cdp(ws_url, connect_timeout, started)
+            browser = await self._connect_cdp(ws_url, connect_deadline, started)
         except SourceFailure as error:
             return EngineCheckResult(
                 engine=self.id,
@@ -782,6 +1070,20 @@ class CloakBrowserEngine(CollectionEngine):
                 checked_at=checked_at,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 error_code=error.code,
+                service_version=service_version,
+                browser_version=self.last_browser_version,
+                client_version=client_version,
+                geoip_requested=geoip,
+                shared_browser_running=was_running if before_root is not None else None,
+            )
+        except Exception as error:
+            classified = self._classify_browser_error(error, phase="connect", started=started)
+            return EngineCheckResult(
+                engine=self.id,
+                status="error",
+                checked_at=checked_at,
+                duration_ms=classified.duration_ms or 0,
+                error_code=classified.code,
                 service_version=service_version,
                 browser_version=self.last_browser_version,
                 client_version=client_version,
@@ -816,13 +1118,27 @@ class CloakBrowserEngine(CollectionEngine):
                     loc = proc.get("locale")
                     actual_tz = str(tz)[:80] if isinstance(tz, str) and tz else None
                     actual_locale = str(loc)[:80] if isinstance(loc, str) and loc else None
-                    has_geoip = bool(actual_tz or actual_locale)
-                    if geoip and has_geoip:
-                        geoip_status = "active"
-                    elif not geoip and not has_geoip:
-                        geoip_status = "inactive"
+                    explicit_geoip = proc.get("geoip")
+                    if isinstance(explicit_geoip, bool):
+                        if explicit_geoip and geoip:
+                            geoip_status = "active"
+                        elif not explicit_geoip and not geoip:
+                            geoip_status = "inactive"
+                        else:
+                            geoip_status = "mismatch"
+                    elif geoip:
+                        if not actual_tz and not actual_locale:
+                            geoip_status = "mismatch"
+                        elif not was_running and actual_tz and actual_locale:
+                            geoip_status = "active"
+                        else:
+                            # Pre-existing shared browser or partial metadata without explicit
+                            # server geoip flag cannot prove GeoIP vs static container config.
+                            geoip_status = "unverified"
                     else:
-                        geoip_status = "mismatch"
+                        geoip_status = (
+                            "inactive" if (not actual_tz and not actual_locale) else "unverified"
+                        )
                 else:
                     shared_running = False
                     geoip_status = "pending" if geoip else "inactive"
@@ -848,8 +1164,10 @@ class CloakBrowserEngine(CollectionEngine):
 
     async def aclose(self) -> None:
         self._closed = True
-        async with self._cond:
-            self._cond.notify_all()
+        while self._waiters:
+            waiter = self._waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
         async with self._pw_lock:
             pw, self._playwright = self._playwright, None
         if pw is not None:

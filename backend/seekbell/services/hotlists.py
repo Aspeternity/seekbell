@@ -29,14 +29,14 @@ from seekbell.db.models import (
 )
 from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
-from seekbell.services.collectors import resolve_hotlist_engine
+from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
 from seekbell.services.hotlist_settings import configuration
 from seekbell.sites.hotlists import HOTLIST_SOURCES, number, text
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
 MAX_BYTES = 1024 * 1024
 logger = logging.getLogger(__name__)
-WAITING_CODES = ("source_busy", "source_cooldown", "collection_priority")
+WAITING_CODES = ("source_busy", "source_cooldown", "collection_priority", "browser_busy")
 EXPOSED_FAILURE_CODES = frozenset(
     {
         "http_403",
@@ -101,16 +101,42 @@ class HotlistService:
         self.warmer = None
         self.wait_seconds = 25
         self.changed, self.nudge = asyncio.Event(), asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        """Bind the owning event loop so sync worker threads can wake safely."""
+        self._loop = loop
+
+    def _capture_loop(self) -> None:
+        if self._loop is None:
+            with suppress(RuntimeError):
+                self._loop = asyncio.get_running_loop()
 
     def _notify(self):
         self.changed.set()
         self.changed = asyncio.Event()
 
-    def wake(self, *, nudge: bool = False):
-        """Release waiting board reads so they re-check their stop condition."""
+    def _wake_on_loop(self, nudge: bool = False) -> None:
         if nudge:
             self.nudge.set()
         self._notify()
+
+    def wake(self, *, nudge: bool = False):
+        """Release waiting board reads safely from either the event loop or a worker thread."""
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and (self._loop is None or running is self._loop):
+            self._loop = running
+            self._wake_on_loop(nudge)
+            return
+        if self._loop is not None and not self._loop.is_closed():
+            with suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._wake_on_loop, nudge)
+            return
+        # Fallback for unit tests calling wake() before any loop has run.
+        self._wake_on_loop(nudge)
 
     async def aclose(self):
         self.closed = True
@@ -282,6 +308,7 @@ class HotlistService:
                 error_code=None,
                 deferred=False,
                 engine_id=engine_id,
+                last_engine_id=engine_id,
                 http_status=http_status,
                 duration_ms=duration_ms,
                 connect_ms=connect_ms,
@@ -295,6 +322,7 @@ class HotlistService:
                 error_code=error.code,
                 deferred=True,
                 engine_id=engine_id,
+                last_engine_id=engine_id,
             )
             return
         except SourceFailure as error:
@@ -304,6 +332,20 @@ class HotlistService:
             duration_ms = error.duration_ms
             connect_ms = error.connect_ms
             page_ms = error.page_ms
+            if error.code == "browser_busy":
+                # Concurrency contention defers cleanly without counting as a failure.
+                state.update(
+                    next_attempt_at=max(state["next_attempt_at"], self.clock() + 5),
+                    error_code="browser_busy",
+                    deferred=True,
+                    engine_id=engine_id,
+                    last_engine_id=engine_id,
+                    http_status=None,
+                    duration_ms=duration_ms,
+                    connect_ms=connect_ms,
+                    page_ms=page_ms,
+                )
+                return
             if error.code in EXPOSED_FAILURE_CODES:
                 code = error.code
         except TimeoutError:
@@ -314,6 +356,7 @@ class HotlistService:
         state["failures"] = min(6, state["failures"] + 1)
         state["error_code"] = code
         state["engine_id"] = engine_id
+        state["last_engine_id"] = engine_id
         state["http_status"] = http_status
         state["duration_ms"] = duration_ms
         state["connect_ms"] = connect_ms
@@ -360,13 +403,17 @@ class HotlistService:
                         rss = session.get(Source, BUILTIN_ADAPTERS[website_id].source_id)
                         state = session.get(SourceState, rss.id)
                         website = session.get(Website, website_id)
-                        if rss.enabled and website.enabled:
+                        rss_engine_id, _ = website_engine_settings(session, website_id)
+                        rss_snap = snapshot_engine(session, rss_engine_id)
+                        # Only defer hotlists for RSS collection when RSS can actually run.
+                        if rss.enabled and website.enabled and rss_snap.available:
                             collection_at = state.next_attempt_at
         return interval, collection_at, engine_snap
 
     async def _prepare(self, website_id, period, collection_active=False):
         if self.closed:
             raise RuntimeError("Hotlist service is closed")
+        self._capture_loop()
         source = HOTLIST_SOURCES[website_id]
         key = website_id, source.provider_id, period
         state = self.states.setdefault(
@@ -375,8 +422,11 @@ class HotlistService:
                 "next_attempt_at": 0,
                 "failures": 0,
                 "error_code": None,
+                "config_blocked_code": None,
                 "deferred": False,
-                "engine_id": ENGINE_HTTPX,
+                "configured_engine_id": ENGINE_HTTPX,
+                "last_engine_id": None,
+                "engine_id": None,
                 "http_status": None,
                 "duration_ms": None,
                 "connect_ms": None,
@@ -387,6 +437,7 @@ class HotlistService:
         interval, collection_at, engine_snap = await database_call(
             self._policy, website_id, period, collection_active
         )
+        state["configured_engine_id"] = engine_snap.engine_id
         if self.engine is not None and key not in self.loaded:
             stored = await database_call(self._load, key)
             self.loaded.add(key)
@@ -432,27 +483,34 @@ class HotlistService:
         paced = 0
         task = self.pending.get(key)
         if task is None and not engine_snap.available:
-            # Mark config-blocked state cleanly without network IO, cache loss or retry spam.
+            # Track config unavailability separately so existing access backoff & failures survive.
             blocked_code = engine_snap.blocked_code or "engine_unavailable"
-            state.update(
-                error_code=blocked_code,
-                deferred=False,
-                engine_id=engine_snap.engine_id,
-                next_attempt_at=0,
-            )
+            state["config_blocked_code"] = blocked_code
+            state["configured_engine_id"] = engine_snap.engine_id
             if state != before:
                 self._notify()
             return key, interval, None, 0
-        if task is None and state["error_code"] in ENGINE_CONFIG_BLOCKED_CODES:
-            # Engine was re-enabled or switched: clear blocked marker so due refreshes resume.
-            state.update(error_code=None, failures=0, next_attempt_at=0, deferred=False)
+        if task is None and state.get("config_blocked_code") is not None:
+            # Engine is available again: clear ONLY the config-blocked flag; keep access backoff!
+            state["config_blocked_code"] = None
         if task is None and state["deferred"] and self.request_budget is not None:
-            until, code = await database_call(self.request_budget.view, website_id)
-            if until <= self.clock():
-                state.update(next_attempt_at=0, error_code=None, deferred=False)
+            if state["error_code"] == "browser_busy":
+                if self.clock() >= state["next_attempt_at"]:
+                    state.update(next_attempt_at=0, error_code=None, deferred=False)
             else:
-                state.update(next_attempt_at=until, error_code=code or "source_cooldown")
+                until, code = await database_call(self.request_budget.view, website_id)
+                if until <= self.clock():
+                    state.update(next_attempt_at=0, error_code=None, deferred=False)
+                else:
+                    state.update(next_attempt_at=until, error_code=code or "source_cooldown")
             task = self.pending.get(key)
+        elif (
+            task is None
+            and state["deferred"]
+            and state["error_code"] == "browser_busy"
+            and self.clock() >= state["next_attempt_at"]
+        ):
+            state.update(next_attempt_at=0, error_code=None, deferred=False)
         if task is None and self.clock() >= self._due(key, state, interval):
             until, code = 0, None
             paced = await self._stagger(website_id, period) if stagger else 0
@@ -491,28 +549,40 @@ class HotlistService:
     def _render(self, website_id, period, key, interval):
         source, state, snapshot = HOTLIST_SOURCES[website_id], self.states[key], self.cache.get(key)
         task = self.pending.get(key)
-        blocked = state["error_code"] in ENGINE_CONFIG_BLOCKED_CODES
+        blocked_code = state.get("config_blocked_code") or (
+            state["error_code"] if state["error_code"] in ENGINE_CONFIG_BLOCKED_CODES else None
+        )
+        effective_code = blocked_code or state["error_code"]
         quiet = (
-            not blocked
+            not blocked_code
             and snapshot
             and self.clock() <= snapshot["fetched_at"] + QUIET_INTERVALS * interval
         )
+        snapshot_engine = snapshot.get("engine_id") if snapshot else None
+        configured_engine = state.get("configured_engine_id") or ENGINE_HTTPX
+        last_engine = state.get("last_engine_id")
         return {
             **source.metadata(),
             "period": period,
-            "status": "ready"
+            "status": "stale"
+            if blocked_code and snapshot
+            else "unavailable"
+            if blocked_code
+            else "ready"
             if quiet
             else "waiting"
-            if state["deferred"] or state["error_code"] in WAITING_CODES
+            if state["deferred"] or effective_code in WAITING_CODES
             else "stale"
-            if snapshot and state["error_code"]
+            if snapshot and effective_code
             else "ready"
             if snapshot
             else "unavailable",
             "refreshing": task is not None and not task.done(),
-            "error_code": None if quiet else state["error_code"],
-            "engine_id": state.get("engine_id")
-            or (snapshot.get("engine_id") if snapshot else ENGINE_HTTPX),
+            "error_code": None if quiet else effective_code,
+            "engine_id": snapshot_engine or last_engine or configured_engine,
+            "configured_engine_id": configured_engine,
+            "last_engine_id": last_engine,
+            "snapshot_engine_id": snapshot_engine,
             "next_attempt_at": self._due(key, state, interval),
             "refresh_interval": interval,
             "source_updated_at": snapshot["source_updated_at"] if snapshot else None,
@@ -587,6 +657,7 @@ class HotlistService:
         Continuing long polls never nudge: a change would answer the poll and its
         follow-up would start another pass, turning moving retry times into a loop.
         """
+        self._capture_loop()
         self.viewed_at = self.clock()
         if self.warmer is None or self.warmer.done():
             self.warmer = asyncio.create_task(self._warm())

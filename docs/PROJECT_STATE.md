@@ -1,38 +1,36 @@
 # 当前状态
 
-更新于 2026-12-06（Asia/Shanghai）。
+更新于 2026-12-07（Asia/Shanghai）。
 
 ## 开局
 
-正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前工作分支为 `feat/p0-collection-engines`（基于 `after-0.9.3` `9ba1a04` / v0.9.3 `dd4df2d`）。仓库仍保留未跟踪的 `assets/`（待审，勿改动/提交）。
+正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前工作分支为 `feat/p0-collection-engines`，对应 Draft PR #45（目标 `main`）。仓库仍保留未跟踪的 `assets/`（待审，勿改动/提交）。
 
 ## 计划位置
 
-M0–M4 及 v0.9.0–v0.9.3 均已发布。**P0 多采集引擎（P0-A 至 P0-F）**已在本地 `feat/p0-collection-engines` 完成实现与离线自动验证：
+M0–M4 及 v0.9.0–v0.9.3 均已发布。**P0 多采集引擎**已在 `feat/p0-collection-engines`（Draft PR #45）完成初版交付并通过 GitHub Actions 双架构（`amd64` + `arm64`）与 CodeQL 验证；现已完成独立代码审查全部 11 项问题（H01–H05、M01–M06）的逐项复核、最小复现测试与修复：
 
-- 统一采集引擎抽象层（`backend/seekbell/collectors/{base,httpx_engine,cloakbrowser_engine,flaresolverr_engine,manager}.py`），支持原生 HTTPX（默认内置）、外置 CloakBrowser（Playwright `1.65.3` Async CDP，连接独立 `cloakserve`）与外置 FlareSolverr（官方 HTTP API `/v1`）。
-- 数据库迁移 `0024_collection_engines`：新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 及探测/热榜诊断字段，保持 `sources`/`source_runs` 旧列与历史迁移测试兼容。
-- 业务与管理接口：`services/collectors.py`、`api/collectors.py`、动态组件版本检测、单任务统一超时预算、共享引擎并发门禁（保留 LINUX DO 站点请求预算与单次失败计数）、`StallWatch` 动态阈值、禁用被引用引擎受影响清单二次确认（不自动切回 HTTPX、不堆积失败记录/退避、重新启用自动恢复）。
-- 前端：系统设置新增第 7 项「采集引擎」（`#/settings/collectors`），网站抽屉支持新帖与热榜双引擎（含热榜“跟随新帖”），运行中心与问题详情展示实际引擎、HTTP 状态、分阶段耗时与条目数。
-- 镜像与文档：`Dockerfile` 仅增 `libatomic1`（不含本地 Chromium/Xvfb/GeoIP DB），新增 `docs/COLLECTION_ENGINES.md`，同步更新 `ARCHITECTURE.md`、`DECISIONS.md`、`README.md`。
+- **高优先级（H01–H05）**：CloakBrowser / FlareSolverr 全阶段异常收敛与真实 `Runtime` 故障隔离；LINUX DO 新帖引擎禁用后 `collection_priority` 不再阻塞独立可用热榜；取消时强制回收 `goto_task`/`oversize_task`/`redirect_task` 并改用同步 waiter 队列消除并发名额竞态；`BrowserContext` 级路由/私网/混淆 IP/弹窗/重定向拦截并补充外置容器网络层隔离文档；热榜分离 `config_blocked_code` 与访问退避状态。
+- **中优先级（M01–M06）**：`record_engine_check` 持久化前二次校验配置 `revision`；GeoIP 区分显式标记与新启动，避免静态时区误报 `active`；`browser_busy` 作为资源竞争延后处理不记故障/告警；CDP 发现/驱动启动/握手严格共享单一 `connect_timeout`；运行中心明确区分配置引擎、上次尝试引擎与缓存来源引擎；`HotlistService.wake()` 通过 `call_soon_threadsafe` 解决跨线程安全。
+- **镜像体积核查**：Playwright Python 包内嵌 Node 驱动（`playwright/driver/node` 146 MiB、`driver/package` 14 MiB、Python 绑定 7 MiB、`greenlet` 2.5 MiB）与 `libatomic1`（45 KiB）构成全部增量（`.venv` 层 +177 MB，总镜像 ~521 MB，零 Chromium/Xvfb/GeoIP DB）；按要求未拆分镜像版本。
 
 ## 已知限制与未验证项
 
-- 仅完成本地 `linux/amd64` 镜像构建与离线合成验证；`uv.lock` 已含 `playwright 1.65.3` / `greenlet 3.5.6` 的 `x86_64` 与 `aarch64` 预编译 wheel，但 `linux/arm64` 原生镜像构建与运行需在 CI 或 arm64 主机验证。
+- 外部浏览器 DNS 解析与出站连接发生在外部 `cloakbrowser` / `flaresolverr` 容器内，防 DNS Rebinding 与内网出站隔离仍依赖宿主防火墙/Docker 网络策略。
 - 尚未在真实目标网站（NodeSeek / LINUX DO）及真实长期运行的外部 `cloakserve` / `FlareSolverr` 容器上做长稳验收。
-- P1/P2（LET、补货/价格监控、自定义网页、自动故障切换、代理池、组件管理中心热更新）严格未提前开发。
+- P1/P2（LET、补货/价格监控、自定义网页、自动故障切换、代理池、组件管理中心热更新）严格未开发。
 
 ## 下一步
 
-1. 用户审阅 `feat/p0-collection-engines` 改动、文档与镜像体积评估，决定是否开启外部实机联调、推送 PR 跑双架构 CI 或安排后续发版。
+1. 等待 Draft PR #45 独立审查复核及双架构 CI 最终确认，决定是否开展实机联调、拆分镜像方案评估或后续合并发布。
 2. 升级到 schema `0024_collection_engines` 前须完整备份；回退旧版需先恢复对应 `0023` 备份再启旧镜像。
 3. 其余待议项维持不变：WebDAV 远程副本（暂缓）、备份第三期升级前备份、程序日志、未跟踪 `assets/brand/` 图标。
 
 ## 授权
 
-本次授权范围限于在本地 `feat/p0-collection-engines` 分支实施与验证 P0 多采集引擎；**未授权**合并 `main`、推送远端、发布镜像/Release、部署或真实外发消息。
+已授权在 `feat/p0-collection-engines` 实施审查修复、重新执行全量回归测试、推送远端触发双架构 CI 并更新 Draft PR #45；**未授权**合并 `main`、发布正式版本/镜像、升级生产环境、拆分镜像版本或开发 P1/P2。
 
 ## 按需读取
 
-- 多采集引擎：`docs/COLLECTION_ENGINES.md`、`ARCHITECTURE.md`“P0 多采集引擎架构”、`DECISIONS.md` 2026-12-06、`backend/seekbell/collectors/`、`services/{collectors,collection,hotlists,source_probe,operations,stalls}.py`、`api/{collectors,management}.py`、`frontend/src/{collectors.ts,pages/CollectorSettings.vue,pages/Websites.vue,components/WebsiteHotlistSettings.vue}`。
+- 多采集引擎：`docs/COLLECTION_ENGINES.md`、`ARCHITECTURE.md`“P0 多采集引擎架构”、`DECISIONS.md` 2026-12-06、`backend/seekbell/collectors/`、`services/{collectors,collection,hotlists,source_probe,operations,stalls}.py`、`api/{collectors,management}.py`、`tests/test_p0_review_fixes.py`。
 - 备份/设置/告警/运行中心：见 `ARCHITECTURE.md` 各对应章节与 `README.md`。

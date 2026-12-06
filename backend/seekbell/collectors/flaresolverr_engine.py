@@ -160,6 +160,12 @@ class FlareSolverrEngine(CollectionEngine):
                 engine=self.id,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
             ) from None
+        except Exception:
+            raise SourceFailure(
+                "engine_unreachable",
+                engine=self.id,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+            ) from None
 
         total_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
@@ -338,6 +344,15 @@ class FlareSolverrEngine(CollectionEngine):
                 checked_at=checked_at,
                 duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 error_code=error.code,
+                client_version=client_version,
+            )
+        except Exception:
+            return EngineCheckResult(
+                engine=self.id,
+                status="error",
+                checked_at=checked_at,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                error_code="engine_unreachable",
                 client_version=client_version,
             )
 

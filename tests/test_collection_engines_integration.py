@@ -850,14 +850,15 @@ def test_shared_concurrency_single_timeout_backoff_dynamic_stall_and_fault_isola
         assert stalled(col_actor, runtime.started_at, now) is False
 
         # 3. Meanwhile, manual probe on LINUX DO shares the SAME CloakBrowser gate -> browser_busy!
+        # Under M03, browser_busy is resource contention (deferred/waiting, not fault/failure).
         probe_res = await probe_check(runtime.sources["linuxdo"])
-        assert probe_res["status"] == "failure"
+        assert probe_res["status"] == "deferred"
         assert probe_res["code"] == "browser_busy"
         assert probe_res["engine_id"] == ENGINE_CLOAKBROWSER
 
         # Also verify Hotlist refresh shares the SAME CloakBrowser gate -> browser_busy!
         hot_res = await hotlists.get("nodeseek", "realtime")
-        assert hot_res["status"] == "unavailable"
+        assert hot_res["status"] == "waiting"
         assert hot_res["error_code"] == "browser_busy"
 
         # Release the first fetch -> succeeds cleanly

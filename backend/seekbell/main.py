@@ -163,6 +163,8 @@ def create_app(
             )
             # Test factories also follow the live catalog of visible hotlists.
             app.state.hotlists.catalog = partial(hotlist_catalog, engine)
+            if hasattr(app.state.hotlists, "bind_loop"):
+                app.state.hotlists.bind_loop(asyncio.get_running_loop())
             stack.push_async_callback(app.state.hotlists.aclose)
             app.state.target_testing = ConfiguredTargetTesting(engine, registry.notifiers)
             app.state.manual_sending = ManualSending(engine, registry.notifiers)

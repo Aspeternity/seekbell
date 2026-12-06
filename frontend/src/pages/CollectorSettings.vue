@@ -711,11 +711,19 @@ await untilShown(load())
             <p v-if="cloakDisplayCheck.geoip_status === 'mismatch'" class="collector-check-warn">
               共享浏览器已在运行且实际地区配置与当前选项不一致，保存不代表已生效；请待外部服务空闲回收或重启后再测试确认。
             </p>
+            <p v-else-if="cloakDisplayCheck.geoip_status === 'unverified'" class="small-note">
+              未能确认 GeoIP 是否实际生效（共享浏览器可能此前已在运行，或服务端未返回明确 GeoIP
+              标记），请结合上方实际时区/语言或在空闲回收后重测。
+            </p>
             <p v-if="cloakDisplayCheck.config_changed" class="collector-check-warn">
               服务地址或 GeoIP 选项在最近一次测试后已变更，请重新测试确认实际生效状态。
             </p>
             <p v-if="cloakLiveCheck && !cloakLiveCheck.persisted" class="small-note">
-              当前显示的是未保存草稿的实时测试结果，点击下方保存按钮后才会更新配置。
+              {{
+                cloakDirty
+                  ? '当前显示的是未保存草稿的实时测试结果，点击下方保存按钮后才会更新配置。'
+                  : '检测期间已保存配置发生变化，本次测试结果未写回历史记录，请刷新后重测。'
+              }}
             </p>
           </div>
 
@@ -869,7 +877,11 @@ await untilShown(load())
               服务地址在最近一次测试后已变更，请重新测试确认连通性。
             </p>
             <p v-if="flareLiveCheck && !flareLiveCheck.persisted" class="small-note">
-              当前显示的是未保存草稿的实时测试结果，点击下方保存按钮后才会更新配置。
+              {{
+                flareDirty
+                  ? '当前显示的是未保存草稿的实时测试结果，点击下方保存按钮后才会更新配置。'
+                  : '检测期间已保存配置发生变化，本次测试结果未写回历史记录，请刷新后重测。'
+              }}
             </p>
           </div>
 

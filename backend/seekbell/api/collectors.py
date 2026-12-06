@@ -21,7 +21,7 @@ from seekbell.db.transactions import database_call
 from seekbell.services.collectors import (
     CollectorConflict,
     EngineInUse,
-    get_engine_config,
+    get_engine_state,
     list_engines,
     record_engine_check,
     update_engine,
@@ -113,8 +113,8 @@ async def test_collector(
         raise HTTPException(429, "该采集引擎正在执行连接测试，请稍候重试。")
 
     async with lock:
-        _, saved_config = await database_call(
-            get_engine_config, request.app.state.engine, engine_id
+        _, saved_config, saved_revision = await database_call(
+            get_engine_state, request.app.state.engine, engine_id
         )
         raw_config = (
             values.config if values is not None and values.config is not None else saved_config
@@ -129,15 +129,20 @@ async def test_collector(
 
         if matches_saved:
             updated = await database_call(
-                record_engine_check, request.app.state.engine, engine_id, result
+                record_engine_check,
+                request.app.state.engine,
+                engine_id,
+                result,
+                expected_revision=saved_revision,
             )
-            snapshot = await database_call(list_engines, request.app.state.engine)
-            return {
-                "result": _serialize_check(engine_id, result),
-                "persisted": True,
-                "engine": updated,
-                "components": snapshot["components"],
-            }
+            if updated is not None:
+                snapshot = await database_call(list_engines, request.app.state.engine)
+                return {
+                    "result": _serialize_check(engine_id, result),
+                    "persisted": True,
+                    "engine": updated,
+                    "components": snapshot["components"],
+                }
 
         return {
             "result": _serialize_check(engine_id, result),

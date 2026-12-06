@@ -115,7 +115,7 @@ const showWaiting = computed(
   () =>
     snapshot.value?.status === 'waiting' &&
     (!hasSnapshot.value ||
-      !['source_busy', 'source_cooldown', 'collection_priority'].includes(
+      !['source_busy', 'source_cooldown', 'collection_priority', 'browser_busy'].includes(
         snapshot.value.error_code || '',
       )),
 )
@@ -282,13 +282,15 @@ await untilShown(
                 <span>{{
                   snapshot.error_code === 'collection_priority'
                     ? '优先完成新帖采集，随后更新榜单。'
-                    : snapshot.error_code === 'access_challenge'
-                      ? '本站请求遇到 Cloudflare 验证，本次榜单更新已延后。'
-                      : snapshot.error_code === 'http_429'
-                        ? '本站请求受限（429），本次榜单更新已延后。'
-                        : snapshot.error_code === 'http_403'
-                          ? '本站来源拒绝访问，本次榜单更新已延后。'
-                          : '正在等待同站请求间隔，稍后自动重试。'
+                    : snapshot.error_code === 'browser_busy'
+                      ? '外置浏览器并发已满，本次榜单更新已延后。'
+                      : snapshot.error_code === 'access_challenge'
+                        ? '本站请求遇到 Cloudflare 验证，本次榜单更新已延后。'
+                        : snapshot.error_code === 'http_429'
+                          ? '本站请求受限（429），本次榜单更新已延后。'
+                          : snapshot.error_code === 'http_403'
+                            ? '本站来源拒绝访问，本次榜单更新已延后。'
+                            : '正在等待同站请求间隔，稍后自动重试。'
                 }}</span>
                 <span>预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。</span>
               </p>

@@ -135,8 +135,19 @@ function sourceMetricsText(row: SourceRow): string {
   if (run.item_count != null) parts.push(run.item_count + ' 条')
   return parts.join(' · ')
 }
-function hotlistMetricsText(item: HotlistSite['lists'][number]): string {
+function hotlistMetricsText(site: HotlistSite, item: HotlistSite['lists'][number]): string {
   const parts: string[] = []
+  const configured = item.configured_engine_id || site.effective_engine_id || ''
+  if (item.snapshot_engine_id && item.snapshot_engine_id !== configured) {
+    parts.push('缓存来自 ' + engineShortLabel(item.snapshot_engine_id))
+  }
+  if (
+    item.last_engine_id &&
+    item.last_engine_id !== configured &&
+    item.last_engine_id !== item.snapshot_engine_id
+  ) {
+    parts.push('上次尝试 ' + engineShortLabel(item.last_engine_id))
+  }
   if (item.http_status != null) parts.push('HTTP ' + item.http_status)
   const timing = formatTimingBreakdown(item)
   if (timing) parts.push(timing)
@@ -708,7 +719,9 @@ await untilShown(() => status.ready() && history.ready())
                     <small v-else-if="!codeNode(item) && nodeDetail(item)">{{
                       nodeDetail(item)
                     }}</small>
-                    <small v-if="hotlistMetricsText(item)">{{ hotlistMetricsText(item) }}</small>
+                    <small v-if="hotlistMetricsText(site, item)">{{
+                      hotlistMetricsText(site, item)
+                    }}</small>
                     <small v-if="item.next_attempt_at" :title="stamp(item.next_attempt_at)"
                       >下次尝试 {{ ago(item.next_attempt_at) }}</small
                     >

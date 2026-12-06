@@ -225,14 +225,23 @@ def list_engines(engine) -> dict[str, Any]:
 
 
 def get_engine_config(engine, engine_id: str) -> tuple[bool, dict]:
+    enabled, config, _ = get_engine_state(engine, engine_id)
+    return enabled, config
+
+
+def get_engine_state(engine, engine_id: str) -> tuple[bool, dict, int]:
     with Session(engine) as session:
         row = session.get(CollectorEngine, engine_id)
         if row is None:
             raise ValueError("不支持的采集引擎。")
-        return bool(row.enabled), {
-            **default_engine_config(engine_id),
-            **copy.deepcopy(row.config or {}),
-        }
+        return (
+            bool(row.enabled),
+            {
+                **default_engine_config(engine_id),
+                **copy.deepcopy(row.config or {}),
+            },
+            int(row.revision),
+        )
 
 
 def update_engine(
@@ -278,13 +287,21 @@ def update_engine(
         return engine_view(session, row)
 
 
-def record_engine_check(engine, engine_id: str, result: EngineCheckResult) -> dict[str, Any]:
+def record_engine_check(
+    engine,
+    engine_id: str,
+    result: EngineCheckResult,
+    *,
+    expected_revision: int | None = None,
+) -> dict[str, Any] | None:
     if engine_id not in EXTERNAL_ENGINE_IDS:
         raise ValueError("不支持的采集引擎。")
     with write_session(engine) as session:
         row = session.get(CollectorEngine, engine_id)
         if row is None:
             raise ValueError("不支持的采集引擎。")
+        if expected_revision is not None and row.revision != expected_revision:
+            return None
         row.last_checked_at = result.checked_at
         row.last_status = result.status
         row.last_error_code = result.error_code

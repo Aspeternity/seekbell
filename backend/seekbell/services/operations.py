@@ -294,6 +294,11 @@ def _hotlist_node(period_id, memory, fetched, interval, viewing, source, at, *, 
         return node("stale", "warn", "引擎不可用，旧数据仍可看", code, fetched)
     if memory is None:
         return node("no_record", "none", "本次启动后尚无记录")
+    blocked_code = memory.get("config_blocked_code")
+    if blocked_code:
+        if fetched is None:
+            return node("failed", "fail", "引擎不可用，暂无数据", blocked_code)
+        return node("stale", "warn", "引擎不可用，旧数据仍可看", blocked_code, fetched)
     code = memory["error_code"]
     if code in ENGINE_CONFIG_BLOCKED_CODES:
         if fetched is None:
@@ -303,6 +308,8 @@ def _hotlist_node(period_id, memory, fetched, interval, viewing, source, at, *, 
         return node("refreshing", "ok", "刷新中", None, fetched)
     if code == "collection_priority":
         return node("waiting", "wait", "采集优先", "下次", memory["next_attempt_at"])
+    if code == "browser_busy":
+        return node("waiting", "wait", "浏览器繁忙", "下次", memory["next_attempt_at"])
     if memory["deferred"] or code in ("source_busy", "source_cooldown"):
         return node("waiting", "wait", "共享退避", "下次", memory["next_attempt_at"])
     if memory["failures"] and code:
@@ -342,11 +349,11 @@ def _hotlists(session, engine, observed, at):
             memory = observed["lists"].get(key)
             snap_row = snapshots.get(key)
             fetched_at = snap_row.fetched_at if snap_row is not None else None
-            actual_engine = (
-                (memory.get("engine_id") if memory else None)
-                or (snap_row.engine_id if snap_row is not None else None)
-                or effective_engine_id
+            last_engine = memory.get("last_engine_id") if memory else None
+            snapshot_engine_id = (
+                (snap_row.engine_id or ENGINE_HTTPX) if snap_row is not None else None
             )
+            actual_engine = last_engine or snapshot_engine_id or effective_engine_id
             item_count = (
                 memory.get("item_count")
                 if memory and memory.get("item_count") is not None
@@ -362,6 +369,20 @@ def _hotlists(session, engine, observed, at):
                     "period_label": period["label"],
                     "engine_id": actual_engine,
                     "engine_label": ENGINE_LABELS.get(actual_engine, actual_engine),
+                    "configured_engine_id": effective_engine_id,
+                    "configured_engine_label": ENGINE_LABELS.get(
+                        effective_engine_id, effective_engine_id
+                    ),
+                    "last_engine_id": last_engine,
+                    "last_engine_label": (
+                        ENGINE_LABELS.get(last_engine, last_engine) if last_engine else None
+                    ),
+                    "snapshot_engine_id": snapshot_engine_id,
+                    "snapshot_engine_label": (
+                        ENGINE_LABELS.get(snapshot_engine_id, snapshot_engine_id)
+                        if snapshot_engine_id
+                        else None
+                    ),
                     "http_status": memory.get("http_status") if memory else None,
                     "duration_ms": memory.get("duration_ms") if memory else None,
                     "connect_ms": memory.get("connect_ms") if memory else None,
@@ -375,7 +396,11 @@ def _hotlists(session, engine, observed, at):
                     "error_code": (
                         engine_snap.blocked_code
                         if not engine_snap.available
-                        else (memory.get("error_code") if memory else None)
+                        else (
+                            memory.get("config_blocked_code") or memory.get("error_code")
+                            if memory
+                            else None
+                        )
                     ),
                     **_hotlist_node(
                         period["id"],

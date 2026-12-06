@@ -213,13 +213,17 @@ def finish(engine, source_id, at, *, count=None, error=None, metrics=None):
         return probe_view(probe)
 
 
-def finish_deferred(engine, source_id, at, error):
+def finish_deferred(engine, source_id, at, error, *, engine_id=None, duration_ms=None):
     with write_session(engine) as session:
         source = session.get(Source, source_id)
         probe = session.get(SourceProbe, source_id)
         probe.finished_at = at
         probe.next_attempt_at = error.next_attempt_at
         probe.status, probe.code, probe.item_count = "deferred", error.code, None
+        if engine_id is not None:
+            probe.engine_id = engine_id
+        if duration_ms is not None:
+            probe.duration_ms = duration_ms
         if source.website_id == "linuxdo":
             probe.next_attempt_at = max(
                 probe.next_attempt_at,
@@ -251,6 +255,17 @@ async def check(runner):
                 finish_deferred, runner.engine, runner.source_id, runner.clock(), error
             )
         except SourceFailure as error:
+            if error.code == "browser_busy":
+                now = runner.clock()
+                return await database_call(
+                    finish_deferred,
+                    runner.engine,
+                    runner.source_id,
+                    now,
+                    SourceDeferred(now + 5, "browser_busy"),
+                    engine_id=error.engine or engine_snap.engine_id,
+                    duration_ms=error.duration_ms,
+                )
             return await database_call(
                 finish, runner.engine, runner.source_id, runner.clock(), error=error
             )

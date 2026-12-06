@@ -60,6 +60,7 @@ class SourceRunner:
         self.managed, self.tick, self.fetch_timeout = managed, tick, fetch_timeout
         self.last_loop_at: float | None = None
         self.active_timeout: float = 0.0
+        self._busy_until: float = 0.0
         # Told after a round stored new content (the cleanup's content limit listens).
         self.on_new_content = on_new_content
 
@@ -172,6 +173,8 @@ class SourceRunner:
                 at=self.clock(),
             )
             return PollOutcome("engine_blocked", code)
+        if self.clock() < self._busy_until:
+            return PollOutcome("backoff", "browser_busy")
         if self.clock() < snapshot["next_attempt_at"]:
             return PollOutcome("backoff")
         if self._lock.locked():
@@ -203,6 +206,10 @@ class SourceRunner:
             except SourceDeferred as exc:
                 return PollOutcome("backoff", exc.code)
             except SourceFailure as exc:
+                if exc.code == "browser_busy":
+                    # Resource contention defers cleanly without failure count or alerts.
+                    self._busy_until = self.clock() + 3.0
+                    return PollOutcome("backoff", "browser_busy")
                 await database_call(
                     self.ingestion.record_failure,
                     self.source_id,

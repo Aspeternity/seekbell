@@ -153,7 +153,7 @@ export function geoipStatusLabel(status: EngineCheckView['geoip_status']): strin
     case 'pending':
       return '待首次启动生效'
     case 'unverified':
-      return '服务端未返回地区状态'
+      return '无法确认是否生效'
     default:
       return '未检测'
   }

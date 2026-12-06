@@ -35,6 +35,9 @@ const metricsLine = computed(() => {
       }}
     </strong>
     <p v-if="result.status === 'success'">有效帖子 {{ result.item_count }} 条，仅检查，未入库。</p>
+    <p v-else-if="result.status === 'deferred' && result.code === 'browser_busy'">
+      外置浏览器并发已满，{{ historical ? '当时' : '本次' }}连接测试已延后。
+    </p>
     <p v-else-if="result.status === 'deferred'">
       {{ historical ? '当时' : '当前' }}来源正在处理其他请求或等待请求间隔。
     </p>

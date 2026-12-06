@@ -79,6 +79,12 @@ export interface HotlistListStatus extends StatusNode {
   period_label: string
   engine_id?: string
   engine_label?: string
+  configured_engine_id?: string
+  configured_engine_label?: string
+  last_engine_id?: string | null
+  last_engine_label?: string | null
+  snapshot_engine_id?: string | null
+  snapshot_engine_label?: string | null
   http_status?: number | null
   duration_ms?: number | null
   connect_ms?: number | null
