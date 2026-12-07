@@ -1,36 +1,41 @@
 # 当前状态
 
-更新于 2026-12-07（Asia/Shanghai）。
+更新于 2026-12-08（Asia/Shanghai）。
 
 ## 开局
 
-正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前分支 `fix/rc2-engine-data-and-state`（PR #46，目标 `main`）；保留未跟踪 `assets/`（待审，勿改动/提交）。
+正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前分支 `fix/rc2-cloakbrowser-http-307`（基于 `main@d36ba2e`，Draft PR 目标 `main`，待独立源码审查）；保留未跟踪 `assets/`（待审，勿改动/提交）。
 
 ## 计划位置
 
-M0–M4、v0.9.0–v0.9.3 与 `v0.10.0-rc.1`（schema `0024`）已完成。**RC.2（`0.10.0-rc.2`，P0-01 至 P0-05，迁移 `0025_runtime_state_cycles`）**已完成全部修复、项目所有者产品决策修订、NodeSeek 热榜显式 `Retry-After` 持久化收尾与版本号更新，正执行最终 CI 验证、PR #46 合并及 `v0.10.0-rc.2` Pre-release 发布（不更新 `latest`）：
+M0–M4、v0.9.0–v0.9.3、`v0.10.0-rc.1` 与 `v0.10.0-rc.2`（`d36ba2e`，PR #46，未更新 `latest`）已完成。RC.2 持证 CloakBrowser 实机验收 LINUX DO RSS 时发现间歇性 `http_307`（23:39–23:41 正常 200，23:42–23:43 连续 `http_307`，耗时 1.04–1.08s）。
 
-- **外置引擎通用集成与正常生命周期**：CloakBrowser 与 FlareSolverr 按官方接口通用集成，以 HTTP 200 提取有效 RSS/JSON 为成功标准；CloakBrowser 放行正常公网子资源与子框架、不因中间导航提前中止、统一受 `fetch_timeout` 约束，保留 SSRF/私网拦截、主框架同源限制、弹窗关闭、1 MiB 上限与资源清理。
-- **统一 2 秒手动冷却与状态清除**：取消 LINUX DO 最小 60 秒间隔（放宽至 10 秒，默认 60 秒）与每周热榜错峰（保留 7 天快照）；全站手动测试统一按站 2 秒冷却；切引擎、手工重置与选项 B 完整删除均清除本地故障与本地调度退避，仅独立保留显式 `Retry-After`（LINUX DO 同源共享 `website_request_states`，NodeSeek RSS 与 `api.bimg.eu.org` 热榜分别持久化在 `website_request_states` 与 `hotlist_runtime_states`）。
-- **治理规则**：后续涉及产品功能限制的设计决策必须由项目所有者确认，不得由审查者擅自决定（已写入 `docs/DECISIONS.md`）。
+## 进行中
 
-## 验证证据
+已完成 CloakBrowser HTTP 307 专项根因修复、脱敏诊断日志与真实 Chromium 回归测试，并提交至 `fix/rc2-cloakbrowser-http-307` Draft PR 等待审查与全量 CI：
 
-- 本地验证：全量后端 `pytest` 1110 passed（含 NodeSeek 热榜 `Retry-After` 跨重启/重置/删除持久化与 RSS 隔离回归测试）、真实无头 Chromium CDP 6 passed、`ruff`/隐私/`bump_version --check`/离线演示、前端 Prettier/`vue-tsc`/Vite 构建通过；真实 `FlareSolverr 3.5.2` 容器联调 8/8 通过。PR #46 全量 CI（含双架构容器与 CodeQL）验证通过后合并发布。
+- `backend/seekbell/collectors/cloakbrowser_engine.py`：
+  1. `_on_page_response` 跳过带有效 `Location`（或 `Non-Authoritative-Reason`/`redirected_to`）的中间 HTTP 3xx 跳转响应，仅记录诊断状态链与在途 `pending_redirect`，不再提前入队或唤醒最终响应选择；响应/失败监听改用严格主框架判定（`fail_closed=False`），防止弹窗/子框架干扰。
+  2. 用单调前向游标 `nav_cursor` 与 `_follow_redirected_to()` 替换 `reversed(nav_responses)` 回溯，修复 `307 -> HTML` 场景下回退选中旧 307 并误报 `http_307`（含掩盖 `403` 挑战）的缺陷。
+  3. `_read_checked_response` 在非 HTML 非 200 短路前优先识别 3xx 重定向（先验同源边界，再跟随 `redirected_to`/等待在途跳转目标），避免对 3xx 调用 `body()` 或提前短路；无 `Location` 终端 307 仍快速按 `http_307` 返回。
+  4. 监听 `page.on("requestfailed")` 与 CDP `Network.loadingFailed`，`_await_dynamic_settle` 及 `body()` 被抢占恢复在 `pending_redirect` 在途时持续等待直至目标响应或失败（对 `ERR_TOO_MANY_REDIRECTS` 循环快速收敛为 `http_307`）。
+  5. 新增脱敏诊断日志（异常 `WARNING`、正常 `DEBUG`），记录 `status_trail`、`location`、`content_type`、`final_url`、`nav_failure`、`stage`，剥离凭据、query、fragment、控制字符与 Playwright `Call log`。
+- `tests/test_external_engines.py`：新增脱敏函数与 307 响应选择/非主框架隔离单元测试。
+- `tests/test_cloakbrowser_real_cdp.py`：新增本地受控 HTTP 服务标准 307 至 RSS/JSON、链式/同 URL+Cookie、`307->HTML->JS->307`、客户端导航/POST 遇 307、`307->403` 挑战、无 `Location` 307、307 循环与跨端口禁止 307 的真实 Chromium CDP 回归测试。
 
-## 已知限制
-
-- **官方持证 CloakBrowser（`cloakserve`）尚未完成持证环境实机验收**，将由用户升级 `v0.10.0-rc.2` 后在现有持证 Docker 环境完成实机验收（步骤见 `docs/COLLECTION_ENGINES.md` 第 6 节）。
-- `v0.10.0-rc.2` 为 Pre-release，仅发布 `0.10.0-rc.2` 双架构统一镜像，**不更新 `latest`**。
+验证证据（`SeekBell-Dev`）：
+- 修复前对比（临时 worktree `d36ba2e` 加载旧 `cloakbrowser_engine.py` 运行新增真实 Chromium 307 回归测试）：`test_real_cdp_http_307_redirects_and_sanitized_diagnostics` **FAILED**（在 `cloakbrowser_engine.py:1476` 抛出 `SourceFailure: http_307`）。
+- 修复后本地验证：`SEEKBELL_REQUIRE_REAL_BROWSER=1 .venv/bin/pytest` 定向 35 passed（含真实 Chromium CDP 7/7 passed）、`ruff check` / `ruff format --check`、`check_privacy.py --identity` 通过；全量验证由 Draft PR CI 执行；持证 CloakBrowser 实机复验待审查后安排。
 
 ## 下一步
 
-1. 完成 PR #46 合并与 `v0.10.0-rc.2` Pre-release 镜像发布，由用户在现有 Docker 环境实机验收官方持证 CloakBrowser。
+1. 完成独立源码审查并确认 Draft PR 全量 CI 结果。
+2. 待用户另行明确授权后再决定是否合并 `main` 或发布新版本（不修改 `latest`）。
 
 ## 授权
 
-已获用户明确授权：完成 NodeSeek 热榜 `Retry-After` 小范围修正、更新版本号至 `0.10.0-rc.2`、CI 通过后合并 PR #46 并发布 `v0.10.0-rc.2` Pre-release（不更新 `latest`）。**未授权**更新 `latest` 或发布 `v0.10.0` 正式版。
+本轮已授权：切出独立修复分支 `fix/rc2-cloakbrowser-http-307`，提交推送本轮 HTTP 307 专项修复，创建 Draft PR 并触发全量 CI。**未授权**合并 `main`、发布新版本或修改 `latest`。
 
 ## 按需读取
 
-- `CHANGELOG.md`、`docs/DECISIONS.md`、`docs/COLLECTION_ENGINES.md`、`backend/seekbell/services/{request_budget,hotlists,hotlist_probe,website_removal}.py`。
+- `backend/seekbell/collectors/cloakbrowser_engine.py`、`tests/test_cloakbrowser_real_cdp.py`、`tests/test_external_engines.py`、`docs/COLLECTION_ENGINES.md`。
