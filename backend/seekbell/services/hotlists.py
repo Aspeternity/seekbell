@@ -33,7 +33,7 @@ from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
 from seekbell.services.hotlist_settings import configuration
-from seekbell.services.runtime_state import is_hotlist_cycle_current
+from seekbell.services.runtime_state import hotlist_cycle_matches, is_hotlist_cycle_current
 from seekbell.sites.hotlists import HOTLIST_SOURCES, number, text
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
@@ -96,8 +96,12 @@ class HotlistService:
         self._httpx_engine = HttpxEngine(client=self.client, owns_client=False, clock=clock)
         self.engine_manager = engine_manager
         self.cache, self.states, self.pending, self.started = {}, {}, {}, {}
+        self.pending_generations: dict[tuple, int] = {}
         self.loaded = set()
         self.site_generations: dict[str, int] = {}
+        self._applied_reset_generations: dict[str, int] = {}
+        self._applied_purge_generations: dict[str, int] = {}
+        self._cache_epoch: dict[str, int] = {}
         self.closed = False
         # [(website_id, periods)] in warm order; the application binds it to the database.
         self.catalog = list
@@ -151,18 +155,98 @@ class HotlistService:
         nudge: bool = True,
     ) -> list[asyncio.Task]:
         prev_gen = self.site_generations.get(website_id, 1)
-        next_gen = (
-            max(prev_gen + 1, int(state_generation))
-            if state_generation is not None
-            else prev_gen + 1
-        )
-        self.site_generations[website_id] = next_gen
         cancelled: list[asyncio.Task] = []
+
+        if state_generation is not None:
+            target_gen = int(state_generation)
+            if target_gen < prev_gen:
+                # Out-of-order stale callback: never downgrade generation or cancel newer work.
+                for key, task in list(self.pending.items()):
+                    if key[0] != website_id:
+                        continue
+                    task_gen = self.pending_generations.get(key, 1)
+                    if task_gen < target_gen or (clear_cache and task_gen <= target_gen):
+                        task.cancel()
+                        cancelled.append(task)
+                        del self.pending[key]
+                        self.pending_generations.pop(key, None)
+                return cancelled
+
+            already_reset = self._applied_reset_generations.get(website_id, 0) >= target_gen
+            already_purged = (not clear_cache) or (
+                self._applied_purge_generations.get(website_id, 0) >= target_gen
+            )
+            if target_gen == prev_gen and already_reset and already_purged:
+                # Duplicate idempotent callback for an already-applied persisted generation.
+                self._wake_on_loop(nudge=nudge)
+                return cancelled
+
+            next_gen = target_gen
+            self.site_generations[website_id] = next_gen
+            self._applied_reset_generations[website_id] = max(
+                self._applied_reset_generations.get(website_id, 0), next_gen
+            )
+            if clear_cache:
+                self._applied_purge_generations[website_id] = max(
+                    self._applied_purge_generations.get(website_id, 0), next_gen
+                )
+                self._cache_epoch[website_id] = self._cache_epoch.get(website_id, 0) + 1
+
+            for key, task in list(self.pending.items()):
+                if key[0] != website_id:
+                    continue
+                task_gen = self.pending_generations.get(key, 1)
+                if task_gen < next_gen or (clear_cache and task_gen <= next_gen):
+                    task.cancel()
+                    cancelled.append(task)
+                    del self.pending[key]
+                    self.pending_generations.pop(key, None)
+
+            for key, st in list(self.states.items()):
+                if key[0] != website_id:
+                    continue
+                st_gen = int(st.get("state_generation", 1))
+                if clear_cache:
+                    if st_gen <= next_gen:
+                        del self.states[key]
+                elif st_gen < next_gen:
+                    st.update(
+                        next_attempt_at=0,
+                        failures=0,
+                        error_code=None,
+                        config_blocked_code=None,
+                        deferred=False,
+                        last_engine_id=None,
+                        engine_id=None,
+                        http_status=None,
+                        duration_ms=None,
+                        connect_ms=None,
+                        page_ms=None,
+                        item_count=None,
+                        state_generation=next_gen,
+                        pending_verify=True,
+                    )
+            if clear_cache:
+                for key in [k for k in self.cache if k[0] == website_id]:
+                    del self.cache[key]
+                for key in [k for k in self.loaded if k[0] == website_id]:
+                    self.loaded.discard(key)
+                for key in [k for k in self.started if k[0] == website_id]:
+                    del self.started[key]
+            self._wake_on_loop(nudge=nudge)
+            return cancelled
+
+        # Fallback for in-memory-only unit tests without persisted DB generations.
+        next_gen = prev_gen + 1
+        self.site_generations[website_id] = next_gen
+        if clear_cache:
+            self._cache_epoch[website_id] = self._cache_epoch.get(website_id, 0) + 1
         for key, task in list(self.pending.items()):
             if key[0] == website_id:
                 task.cancel()
                 cancelled.append(task)
                 del self.pending[key]
+                self.pending_generations.pop(key, None)
         for key, st in list(self.states.items()):
             if key[0] != website_id:
                 continue
@@ -474,8 +558,21 @@ class HotlistService:
                 require_installed=require_installed,
             )
 
+        def _check_current_session(session: Session) -> bool:
+            if self.site_generations.get(source.website_id, 1) != expected_generation:
+                return False
+            return hotlist_cycle_matches(
+                session,
+                source.website_id,
+                expected_generation=expected_generation,
+                expected_engine_id=engine_snap.engine_id,
+                require_installed=require_installed,
+            )
+
         try:
-            result = await self._fetch(source, period, engine_snap, is_current=_check_current)
+            result = await self._fetch(
+                source, period, engine_snap, is_current=_check_current_session
+            )
             engine_id = result.engine
             http_status = result.status_code
             duration_ms = result.duration_ms
@@ -516,6 +613,8 @@ class HotlistService:
                 if not saved:
                     return
             if self.site_generations.get(source.website_id, 1) != expected_generation:
+                return
+            if self.states.get(key) is not state:
                 return
             self.cache[key] = snapshot
             state.update(
@@ -599,12 +698,19 @@ class HotlistService:
             min(86400, retry_after or 0),
         )
         if self.request_budget is not None:
-            until, _ = await database_call(self.request_budget.view, source.website_id)
+            until, _ = await database_call(self._view_budget, source.website_id)
             state["next_attempt_at"] = max(state["next_attempt_at"], until)
+
+    def _view_budget(self, website_id):
+        try:
+            return self.request_budget.view(website_id, auxiliary=True)
+        except TypeError:
+            return self.request_budget.view(website_id)
 
     def _finished(self, key, task):
         if self.pending.get(key) is task:
             del self.pending[key]
+            self.pending_generations.pop(key, None)
         if not task.cancelled():
             task.exception()
         self._notify()
@@ -623,9 +729,8 @@ class HotlistService:
                 _, effective_engine_id = resolve_hotlist_engine(session, website_id)
                 engine_snap = snapshot_engine(session, effective_engine_id)
                 rt = session.get(HotlistRuntimeState, website_id)
-                if rt is not None:
-                    persisted_gen = max(persisted_gen, int(rt.state_generation or 1))
-                    reset_at = rt.state_reset_at
+                persisted_gen = int(rt.state_generation or 1) if rt is not None else 1
+                reset_at = rt.state_reset_at if rt is not None else None
                 installation = session.get(WebsiteInstallation, website_id)
                 installed = installation is not None
                 if installation is not None:
@@ -658,10 +763,42 @@ class HotlistService:
             reset_at,
             installed,
         ) = await database_call(self._policy, website_id, period, collection_active)
-        self.site_generations[website_id] = max(
-            self.site_generations.get(website_id, 1), persisted_gen
+        if self.engine is not None:
+            # Persisted DB generation is authoritative; guard only against a stale _policy read
+            # finishing behind a newer already-applied reset callback.
+            applied_gen = self._applied_reset_generations.get(website_id, 0)
+            if persisted_gen >= applied_gen:
+                self.site_generations[website_id] = persisted_gen
+                current_gen = persisted_gen
+            else:
+                current_gen = self.site_generations.get(website_id, applied_gen)
+        else:
+            current_gen = self.site_generations.get(website_id, 1)
+
+        if self.engine is not None and key not in self.loaded:
+            load_epoch = self._cache_epoch.get(website_id, 0)
+            load_gen = current_gen
+            stored = await database_call(self._load, key)
+            # Only commit loaded snapshot if no concurrent purge or generation advance occurred.
+            if (
+                self._cache_epoch.get(website_id, 0) == load_epoch
+                and self.site_generations.get(website_id, 1) == load_gen
+            ):
+                self.loaded.add(key)
+                if stored:
+                    self.cache.setdefault(key, stored)
+        if self.closed:
+            raise RuntimeError("Hotlist service is closed")
+        oldest = self.clock() - source.snapshot_max_age(period)
+        if key in self.cache and self.cache[key]["fetched_at"] < oldest:
+            del self.cache[key]
+
+        # Re-read authoritative in-memory generation after any await points above.
+        current_gen = self.site_generations.get(website_id, current_gen)
+        cached_fetched = self.cache[key]["fetched_at"] if key in self.cache else None
+        initial_pending_verify = bool(
+            reset_at is not None and (cached_fetched is None or cached_fetched < reset_at)
         )
-        current_gen = self.site_generations[website_id]
         state = self.states.setdefault(
             key,
             {
@@ -679,7 +816,7 @@ class HotlistService:
                 "page_ms": None,
                 "item_count": None,
                 "state_generation": current_gen,
-                "pending_verify": reset_at is not None,
+                "pending_verify": initial_pending_verify,
             },
         )
         if state.get("state_generation", 1) < current_gen:
@@ -700,21 +837,14 @@ class HotlistService:
                 pending_verify=True,
             )
         state["configured_engine_id"] = engine_snap.engine_id
-        if self.engine is not None and key not in self.loaded:
-            stored = await database_call(self._load, key)
-            self.loaded.add(key)
-            if stored:
-                self.cache.setdefault(key, stored)
-        if self.closed:
-            raise RuntimeError("Hotlist service is closed")
-        oldest = self.clock() - source.snapshot_max_age(period)
-        if key in self.cache and self.cache[key]["fetched_at"] < oldest:
-            del self.cache[key]
         return source, key, state, interval, collection_at, engine_snap, current_gen, installed
 
     def _due(self, key, state, interval):
-        # Successful freshness and failed-attempt backoff are independent. A new
-        # configured interval takes effect without clearing failures or snapshots.
+        # Successful freshness and failed-attempt backoff are independent. When a new cycle
+        # awaits first verification (engine switch or manual reset), preserve the old cache
+        # for display while scheduling verification as soon as budget/backoff allows.
+        if state.get("pending_verify"):
+            return state["next_attempt_at"]
         snapshot = self.cache.get(key)
         return max(snapshot["fetched_at"] + interval if snapshot else 0, state["next_attempt_at"])
 
@@ -749,6 +879,7 @@ class HotlistService:
             installed,
         ) = await self._prepare(website_id, period, self.collection_active())
         before = dict(state)
+        ensure_epoch = self._cache_epoch.get(website_id, 0)
         paced = 0
         task = self.pending.get(key)
         if task is None and not engine_snap.available:
@@ -767,7 +898,7 @@ class HotlistService:
                 if self.clock() >= state["next_attempt_at"]:
                     state.update(next_attempt_at=0, error_code=None, deferred=False)
             else:
-                until, code = await database_call(self.request_budget.view, website_id)
+                until, code = await database_call(self._view_budget, website_id)
                 if until <= self.clock():
                     state.update(next_attempt_at=0, error_code=None, deferred=False)
                 else:
@@ -784,14 +915,19 @@ class HotlistService:
             until, code = 0, None
             paced = await self._stagger(website_id, period) if stagger else 0
             if self.request_budget is not None:
-                until, code = await database_call(self.request_budget.view, website_id)
+                until, code = await database_call(self._view_budget, website_id)
                 if website_id == "linuxdo" and self.request_budget.lock.locked():
                     until = max(until, self.clock() + 2)
                     code = code or "source_busy"
             task = self.pending.get(key)
             # Budget/database reads may yield until another reader has already
-            # completed a refresh. Recheck both the task and successful freshness.
-            if task is None and self.clock() >= self._due(key, state, interval):
+            # completed a refresh or a concurrent reset/purge occurred.
+            still_valid = (
+                self._cache_epoch.get(website_id, 0) == ensure_epoch
+                and self.site_generations.get(website_id, 1) == current_gen
+                and self.states.get(key) is state
+            )
+            if still_valid and task is None and self.clock() >= self._due(key, state, interval):
                 if paced > self.clock():
                     pass
                 elif until > self.clock():
@@ -817,6 +953,7 @@ class HotlistService:
                         )
                     )
                     self.pending[key], self.started[key] = task, self.clock()
+                    self.pending_generations[key] = current_gen
                     task.add_done_callback(lambda finished: self._finished(key, finished))
                     self._notify()
         if state != before:
@@ -896,7 +1033,11 @@ class HotlistService:
                 await asyncio.shield(task)
             wake.append((key, interval, paced))
         return min(
-            max(self._due(key, self.states[key], interval), paced) for key, interval, paced in wake
+            max(
+                self._due(key, self.states[key], interval) if key in self.states else self.clock(),
+                paced,
+            )
+            for key, interval, paced in wake
         )
 
     async def warm_once(self):

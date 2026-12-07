@@ -449,23 +449,29 @@ def _hotlists(session, engine, observed, at):
         rt_gen = int(rt.state_generation or 1) if rt is not None else 1
         rt_reset_at = rt.state_reset_at if rt is not None else None
         rt_reset_reason = rt.state_reset_reason if rt is not None else None
-        wait_detail = request_state_detail(session, website.id, at)
+        wait_detail = request_state_detail(session, website.id, at, auxiliary=True)
         lists = []
         for period in policy["periods"]:
             key = website.id, source.provider_id, period["id"]
+            snap_row = snapshots.get(key)
+            fetched_at = snap_row.fetched_at if snap_row is not None else None
             raw_memory = observed["lists"].get(key)
             # If persisted generation moved ahead of in-memory state, treat old memory as reset.
             if raw_memory is not None and int(raw_memory.get("state_generation", 1)) < rt_gen:
                 memory = None
-                pending_verify = True
+                pending_verify = bool(
+                    fetched_at is None or (rt_reset_at and fetched_at < rt_reset_at)
+                )
             else:
                 memory = raw_memory
                 pending_verify = bool(
-                    (memory is None and rt_reset_at is not None)
+                    (
+                        memory is None
+                        and rt_reset_at is not None
+                        and (fetched_at is None or fetched_at < rt_reset_at)
+                    )
                     or (memory is not None and memory.get("pending_verify"))
                 )
-            snap_row = snapshots.get(key)
-            fetched_at = snap_row.fetched_at if snap_row is not None else None
             last_engine = memory.get("last_engine_id") if memory else None
             snapshot_engine_id = (
                 (snap_row.engine_id or ENGINE_HTTPX) if snap_row is not None else None

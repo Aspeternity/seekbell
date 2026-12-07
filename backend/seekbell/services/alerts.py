@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import threading
 import time
 from contextlib import suppress
 
@@ -493,6 +494,13 @@ class AlertWorker:
         self.clock, self.tick, self.timeout = clock, tick, timeout
         self.last_loop_at = None
         self.reminded_at = None
+        self._in_flight_lock = threading.Lock()
+        self._in_flight: set[str] = set()
+
+    def in_flight_ids(self) -> frozenset[str]:
+        """Snapshot AlertDelivery IDs currently sending in this worker."""
+        with self._in_flight_lock:
+            return frozenset(self._in_flight)
 
     def _remind(self, at):
         with write_session(self.engine) as session:
@@ -574,19 +582,25 @@ class AlertWorker:
         if claim is None:
             return False
         key, snapshot, message = claim
-        result = SendResult(status="permanent_error", code="unsupported_notifier")
-        notifier = self.notifiers.get(snapshot["kind"])
-        if notifier:
-            try:
-                result = await asyncio.wait_for(notifier.send(snapshot, message), self.timeout)
-                if not isinstance(result, SendResult):
-                    result = SendResult(status="unknown", code="invalid_notifier_result")
-            except TimeoutError:
-                result = SendResult(status="unknown", code="send_timeout")
-            except Exception:
-                result = SendResult(status="unknown", code="notifier_exception")
-        await database_call(self._finish, key, result)
-        return True
+        with self._in_flight_lock:
+            self._in_flight.add(key)
+        try:
+            result = SendResult(status="permanent_error", code="unsupported_notifier")
+            notifier = self.notifiers.get(snapshot["kind"])
+            if notifier:
+                try:
+                    result = await asyncio.wait_for(notifier.send(snapshot, message), self.timeout)
+                    if not isinstance(result, SendResult):
+                        result = SendResult(status="unknown", code="invalid_notifier_result")
+                except TimeoutError:
+                    result = SendResult(status="unknown", code="send_timeout")
+                except Exception:
+                    result = SendResult(status="unknown", code="notifier_exception")
+            await database_call(self._finish, key, result)
+            return True
+        finally:
+            with self._in_flight_lock:
+                self._in_flight.discard(key)
 
     async def run(self, stop: asyncio.Event):
         while not stop.is_set():

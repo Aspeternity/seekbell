@@ -154,7 +154,8 @@ onBeforeUnmount(() => {
           </li>
         </ul>
         <p v-if="preview.active_leased_deliveries > 0" class="form-errors" role="alert">
-          当前有 {{ preview.active_leased_deliveries }} 条通知正在发送中，请等待几秒后重试完整删除。
+          当前有
+          {{ preview.active_leased_deliveries }} 条通知或告警正在发送中，请等待几秒后重试完整删除。
         </p>
         <p v-if="preview.site_cooldown_preserved && preview.site_cooldown_until" class="small-note">
           站点访问冷却将保留至

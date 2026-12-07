@@ -31,9 +31,10 @@ from seekbell.services.request_budget import (
     MANUAL_RETRY_GAP,
     MAX_RETRY_AFTER,
     REQUEST_GAP,
+    _sync_summary,
     request_state,
 )
-from seekbell.services.runtime_state import get_hotlist_runtime_state, is_hotlist_cycle_current
+from seekbell.services.runtime_state import get_hotlist_runtime_state, hotlist_cycle_matches
 from seekbell.services.source_probe import TEST_COOLDOWN_SECONDS, ProbeConflict
 from seekbell.sites.hotlists import HOTLIST_SOURCES
 
@@ -61,7 +62,7 @@ def hotlist_probe_view(
     current_gen = int(runtime_state.state_generation or 1) if runtime_state is not None else 1
     probe_gen = probe.state_generation
     is_current_cycle = (
-        (probe_gen is None or probe_gen == current_gen)
+        ((probe_gen or 1) == current_gen)
         and (
             runtime_state is None
             or runtime_state.state_reset_at is None
@@ -328,6 +329,7 @@ def finish(
                     row.retry_after_until = max(
                         row.retry_after_until, at + min(MAX_RETRY_AFTER, error.retry_after)
                     )
+                    _sync_summary(row, at)
                 probe.next_attempt_at = max(
                     probe.next_attempt_at, request_state(session, "linuxdo", at, manual=True)[0]
                 )
@@ -458,9 +460,9 @@ async def check_hotlist(
             reserve, db_engine, website_id, target_period, hotlists.clock()
         )
 
-        def _still_current() -> bool:
-            return is_hotlist_cycle_current(
-                db_engine,
+        def _still_current_session(session: Session) -> bool:
+            return hotlist_cycle_matches(
+                session,
                 website_id,
                 expected_generation=expected_gen,
                 expected_engine_id=engine_snap.engine_id,
@@ -474,7 +476,7 @@ async def check_hotlist(
                 engine_snap,
                 manual=True,
                 purpose="probe",
-                is_current=_still_current,
+                is_current=_still_current_session,
             )
             try:
                 snapshot = await asyncio.to_thread(source.parse, result.body, hotlists.clock())

@@ -10,11 +10,16 @@ from seekbell.api.auth import require_admin
 from seekbell.api.history import Paging
 from seekbell.collectors.base import ENGINE_HTTPX, EngineId, HotlistEngineId
 from seekbell.db.models import (
+    HotlistProbe,
+    HotlistRuntimeState,
     NotificationTarget,
     OverviewPreferences,
     Post,
     Source,
+    SourceProbe,
+    SourceRun,
     SourceState,
+    SystemState,
     Task,
     TaskVersion,
     Website,
@@ -250,6 +255,8 @@ def workspace(request: Request):
 
 @router.post("/websites", status_code=201)
 def add_website(values: WebsiteInput, request: Request):
+    now = time.time()
+    new_hotlist_gen = None
     with write_session(request.app.state.engine) as session:
         if session.get(WebsiteInstallation, values.adapter_id):
             raise HTTPException(409, "该网站已添加。")
@@ -257,7 +264,8 @@ def add_website(values: WebsiteInput, request: Request):
         source = session.scalar(select(Source).where(Source.website_id == website.id))
         website.enabled = False
         source.enabled = False
-        session.get(SourceState, source.id).needs_baseline = True
+        state = session.get(SourceState, source.id)
+        state.needs_baseline = True
         position = (session.scalar(select(func.max(WebsiteInstallation.position))) or 0) + 1
         session.add(WebsiteInstallation(website_id=values.adapter_id, position=position))
         if session.get(WebsiteEngineSettings, values.adapter_id) is None:
@@ -267,6 +275,52 @@ def add_website(values: WebsiteInput, request: Request):
                     rss_engine_id=ENGINE_HTTPX,
                     hotlist_engine_id=ENGINE_HTTPX,
                 )
+            )
+        # M02: If this site had prior runtime state/faults/probes (for example, removed in
+        # RC.1 before 0025 existed), start a clean runtime cycle and archive any legacy fault.
+        sys_state = session.get(SystemState, "source:" + source.id)
+        hl_rt = session.get(HotlistRuntimeState, values.adapter_id)
+        has_legacy_source_state = bool(
+            (state.failures or 0) > 0
+            or state.last_error_code is not None
+            or state.last_attempt_at is not None
+            or state.state_reset_at is not None
+            or session.get(SourceProbe, source.id) is not None
+            or (sys_state is not None and sys_state.fault)
+            or session.scalar(select(SourceRun.id).where(SourceRun.source_id == source.id).limit(1))
+            is not None
+        )
+        if has_legacy_source_state:
+            reset_source_cycle(
+                session,
+                values.adapter_id,
+                reason="website_removed",
+                at=now,
+                mark_baseline=True,
+            )
+        has_legacy_hotlist_state = values.adapter_id in HOTLIST_SOURCES and bool(
+            has_legacy_source_state
+            or (hl_rt is not None and hl_rt.state_reset_at is not None)
+            or session.scalar(
+                select(HotlistProbe.period)
+                .where(HotlistProbe.website_id == values.adapter_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_legacy_hotlist_state:
+            hl_res = reset_hotlist_cycle(
+                session, values.adapter_id, reason="website_removed", at=now
+            )
+            new_hotlist_gen = hl_res["state_generation"]
+    if new_hotlist_gen is not None:
+        hotlists = getattr(request.app.state, "hotlists", None)
+        if hotlists is not None:
+            hotlists.reset_site(
+                values.adapter_id,
+                state_generation=new_hotlist_gen,
+                clear_cache=False,
+                nudge=False,
             )
     return {"id": values.adapter_id}
 
@@ -359,10 +413,34 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
     return {"ok": True}
 
 
+def _inflight_delivery_ids(request: Request) -> tuple[frozenset[str], frozenset[str]]:
+    manual_svc = getattr(request.app.state, "manual_sending", None)
+    manual_ids = (
+        manual_svc.in_flight_ids()
+        if manual_svc is not None and hasattr(manual_svc, "in_flight_ids")
+        else frozenset()
+    )
+    runtime = getattr(request.app.state, "runtime", None)
+    alert_worker = getattr(runtime, "alerts", None)
+    alert_ids = (
+        alert_worker.in_flight_ids()
+        if alert_worker is not None and hasattr(alert_worker, "in_flight_ids")
+        else frozenset()
+    )
+    return manual_ids, alert_ids
+
+
 @router.get("/websites/{key}/remove-preview")
 def website_remove_preview(key: WebsiteId, request: Request):
+    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
     try:
-        return remove_preview(request.app.state.engine, key, at=time.time())
+        return remove_preview(
+            request.app.state.engine,
+            key,
+            at=time.time(),
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
+        )
     except WebsiteRemovalConflict as error:
         raise HTTPException(409, str(error)) from None
 
@@ -373,6 +451,7 @@ async def remove_website(
 ):
     delete_data = bool(values.delete_data) if values is not None else False
     confirmation = values.confirmation if values is not None else None
+    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
     try:
         result = await database_call(
             remove_website_data,
@@ -381,6 +460,8 @@ async def remove_website(
             delete_data=delete_data,
             confirmation=confirmation,
             at=time.time(),
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
         )
     except WebsiteRemovalConflict as error:
         raise HTTPException(409, str(error)) from None

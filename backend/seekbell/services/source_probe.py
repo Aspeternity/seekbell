@@ -23,9 +23,10 @@ from seekbell.services.request_budget import (
     MANUAL_RETRY_GAP,
     MAX_RETRY_AFTER,
     REQUEST_GAP,
+    _sync_summary,
     request_state,
 )
-from seekbell.services.runtime_state import is_source_cycle_current
+from seekbell.services.runtime_state import source_cycle_matches
 from seekbell.sites.labels import website_label
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
@@ -53,7 +54,7 @@ def probe_view(
     current_gen = int(state.state_generation or 1) if state is not None else 1
     probe_gen = probe.state_generation
     is_current_cycle = (
-        (probe_gen is None or probe_gen == current_gen)
+        ((probe_gen or 1) == current_gen)
         and (
             state is None
             or state.state_reset_at is None
@@ -321,6 +322,7 @@ def finish(
                     row.retry_after_until = max(
                         row.retry_after_until, at + min(MAX_RETRY_AFTER, error.retry_after)
                     )
+                    _sync_summary(row, at)
                 probe.next_attempt_at = max(
                     probe.next_attempt_at, request_state(session, "linuxdo", at, manual=True)[0]
                 )
@@ -428,9 +430,9 @@ async def check(runner):
             reserve, runner.engine, runner.source_id, runner.clock()
         )
 
-        def _still_current() -> bool:
-            return is_source_cycle_current(
-                runner.engine,
+        def _still_current_session(session: Session) -> bool:
+            return source_cycle_matches(
+                session,
                 runner.source_id,
                 expected_generation=expected_gen,
                 expected_engine_id=engine_snap.engine_id,
@@ -443,11 +445,14 @@ async def check(runner):
                 raise SourceFailure("unsupported_source", engine=engine_snap.engine_id)
             batch, metrics = (
                 await runner.fetch_batch_with_metrics(
-                    adapter, manual=True, engine_snapshot=engine_snap, is_current=_still_current
+                    adapter,
+                    manual=True,
+                    engine_snapshot=engine_snap,
+                    is_current=_still_current_session,
                 )
                 if website_id == "linuxdo"
                 else await runner.fetch_batch_with_metrics(
-                    adapter, engine_snapshot=engine_snap, is_current=_still_current
+                    adapter, engine_snapshot=engine_snap, is_current=_still_current_session
                 )
             )
         except SourceDeferred as error:

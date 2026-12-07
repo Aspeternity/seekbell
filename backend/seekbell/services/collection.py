@@ -23,7 +23,7 @@ from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import website_engine_settings
 from seekbell.services.ingestion import Ingestion, IngestReport
 from seekbell.services.request_budget import MAX_RETRY_AFTER
-from seekbell.services.runtime_state import is_source_cycle_current
+from seekbell.services.runtime_state import is_source_cycle_current, source_cycle_matches
 from seekbell.services.source_probe import next_source_attempt
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
@@ -224,12 +224,21 @@ class SourceRunner:
                     require_installed=self.managed,
                 )
 
+            def _still_current_session(session: Session) -> bool:
+                return source_cycle_matches(
+                    session,
+                    self.source_id,
+                    expected_generation=expected_gen,
+                    expected_engine_id=engine_snap.engine_id,
+                    require_installed=self.managed,
+                )
+
             try:
                 adapter = BUILTIN_ADAPTERS.get(snapshot["website_id"])
                 if adapter is None or snapshot["url"] != adapter.rss_url:
                     raise SourceFailure("unsupported_source", engine=engine_snap.engine_id)
                 batch, metrics = await self.fetch_batch_with_metrics(
-                    adapter, engine_snapshot=engine_snap, is_current=_still_current
+                    adapter, engine_snapshot=engine_snap, is_current=_still_current_session
                 )
             except SourceDeferred as exc:
                 return PollOutcome("backoff", exc.code)

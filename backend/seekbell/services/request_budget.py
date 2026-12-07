@@ -7,6 +7,7 @@ valid origin-level access restrictions.
 """
 
 import asyncio
+import inspect
 import time
 from contextlib import asynccontextmanager
 
@@ -85,7 +86,27 @@ def _sync_summary(row: WebsiteRequestState, now: float) -> None:
         row.error_code = row.error_code or "server_retry_after"
 
 
-def request_state_detail(session: Session, website_id: str, now: float, *, manual: bool = False):
+def _eval_current(check_current, session: Session) -> bool:
+    """Evaluate a cycle guard inside the caller's DB transaction when it accepts `session`."""
+    if check_current is None:
+        return True
+    try:
+        sig = inspect.signature(check_current)
+        params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+        ]
+    except (TypeError, ValueError):
+        params = []
+    if params:
+        return bool(check_current(session))
+    return bool(check_current())
+
+
+def request_state_detail(
+    session: Session, website_id: str, now: float, *, manual: bool = False, auxiliary: bool = False
+):
     """Return structured active wait reason, code and per-category deadlines."""
     empty = {
         "until": 0.0,
@@ -135,6 +156,38 @@ def request_state_detail(session: Session, website_id: str, now: float, *, manua
         else:
             code = "source_cooldown"
             reason = "request_gap" if row.next_request_at > now else None
+    elif auxiliary:
+        # Auxiliary (hotlist) requests share origin/site limits (gap, Retry-After, 429,
+        # site cooldown) but are isolated from RSS's engine-local failure backoff.
+        legacy_site_blocked = (
+            row.blocked_until
+            if row.error_code in (*RATE_LIMIT_FAILURES, *SITE_ACCESS_FAILURES)
+            else 0.0
+        )
+        until = max(
+            row.next_request_at,
+            row.retry_after_until,
+            row.rate_limit_until,
+            row.site_cooldown_until,
+            legacy_site_blocked,
+        )
+        if until <= now:
+            code, reason = None, None
+        elif row.retry_after_until == until and row.retry_after_until > now:
+            reason = "server_retry_after"
+            code = row.error_code or "server_retry_after"
+        elif row.rate_limit_until == until and row.rate_limit_until > now:
+            reason = "rate_limit"
+            code = "http_429"
+        elif row.site_cooldown_until == until and row.site_cooldown_until > now:
+            reason = "site_cooldown"
+            code = row.site_cooldown_code or row.error_code or "access_challenge"
+        elif legacy_site_blocked == until and legacy_site_blocked > now:
+            code = row.error_code
+            reason = "rate_limit" if code == "http_429" else "site_cooldown"
+        else:
+            reason = "request_gap"
+            code = row.error_code if row.error_code in ORIGIN_FAILURES else None
     else:
         until = max(
             row.next_request_at,
@@ -181,14 +234,18 @@ def request_state_detail(session: Session, website_id: str, now: float, *, manua
         "retry_after_until": row.retry_after_until if row.retry_after_until > now else 0.0,
         "rate_limit_until": row.rate_limit_until if row.rate_limit_until > now else 0.0,
         "site_cooldown_until": row.site_cooldown_until if row.site_cooldown_until > now else 0.0,
-        "engine_backoff_until": row.engine_backoff_until if row.engine_backoff_until > now else 0.0,
+        "engine_backoff_until": (
+            0.0
+            if auxiliary
+            else (row.engine_backoff_until if row.engine_backoff_until > now else 0.0)
+        ),
         "next_manual_at": row.next_manual_at if row.next_manual_at > now else 0.0,
         "next_request_at": row.next_request_at if row.next_request_at > now else 0.0,
     }
 
 
-def request_state(session, website_id, now, *, manual=False):
-    detail = request_state_detail(session, website_id, now, manual=manual)
+def request_state(session, website_id, now, *, manual=False, auxiliary=False):
+    detail = request_state_detail(session, website_id, now, manual=manual, auxiliary=auxiliary)
     return detail["until"], detail["code"]
 
 
@@ -209,18 +266,27 @@ class WebsiteRequestBudget:
         self.engine, self.clock = engine, clock
         self.lock = asyncio.Lock()
 
-    def reserve(self, now, *, manual=False):
+    def reserve(self, now, *, manual=False, auxiliary=False, check_current=None):
         with write_session(self.engine) as session:
+            if check_current is not None and not _eval_current(check_current, session):
+                return now + REQUEST_GAP, "stale_cycle"
             row = session.get(WebsiteRequestState, "linuxdo")
-            until, code = request_state(session, "linuxdo", now, manual=manual)
+            until, code = request_state(session, "linuxdo", now, manual=manual, auxiliary=auxiliary)
             if until <= now:
                 row.next_request_at = now + REQUEST_GAP
                 if manual:
                     row.next_manual_at = now + MANUAL_RETRY_GAP
             return until, code
 
-    def failed(self, error, now, *, engine_id=None, origin_only=False):
+    def failed(self, error, now, *, engine_id=None, origin_only=False, check_current=None):
         with write_session(self.engine) as session:
+            effective_origin_only = origin_only
+            if (
+                not effective_origin_only
+                and check_current is not None
+                and not _eval_current(check_current, session)
+            ):
+                effective_origin_only = True
             row = session.get(WebsiteRequestState, "linuxdo")
             actual_engine = engine_id or getattr(error, "engine", None)
             if error.retry_after:
@@ -235,7 +301,7 @@ class WebsiteRequestBudget:
                     row.retry_after_until,
                 )
                 row.error_code = error.code
-            elif origin_only:
+            elif effective_origin_only:
                 # Obsolete-generation requests still honor explicit Retry-After / 429,
                 # but never pollute the new cycle with old engine or old access backoff.
                 _sync_summary(row, now)
@@ -261,8 +327,10 @@ class WebsiteRequestBudget:
                 row.error_code = error.code
             _sync_summary(row, now)
 
-    def succeeded(self):
+    def succeeded(self, *, check_current=None):
         with write_session(self.engine) as session:
+            if check_current is not None and not _eval_current(check_current, session):
+                return False
             row = session.get(WebsiteRequestState, "linuxdo")
             row.blocked_until, row.failures, row.error_code = 0, 0, None
             row.retry_after_until = 0
@@ -277,6 +345,7 @@ class WebsiteRequestBudget:
             row.rate_limit_until = 0
             row.rate_limit_failures = 0
             # Successful manual checks still keep their own persisted cooldown.
+            return True
 
     @asynccontextmanager
     async def request(
@@ -307,7 +376,13 @@ class WebsiteRequestBudget:
         if self.lock.locked():
             raise SourceDeferred(self.clock() + REQUEST_GAP, "source_busy")
         async with self.lock:
-            until, code = await database_call(self.reserve, self.clock(), manual=manual)
+            until, code = await database_call(
+                self.reserve,
+                self.clock(),
+                manual=manual,
+                auxiliary=auxiliary,
+                check_current=is_current,
+            )
             if until > self.clock():
                 raise SourceDeferred(until, code or "source_cooldown")
             try:
@@ -325,9 +400,6 @@ class WebsiteRequestBudget:
                     else:
                         code = "transport_error"
                     error = SourceFailure(code, engine=engine_id)
-                still_current = (
-                    True if is_current is None else bool(await database_call(is_current))
-                )
                 if error.code in SITE_FAILURES and (
                     not auxiliary or error.code in ORIGIN_FAILURES or error.retry_after
                 ):
@@ -336,20 +408,19 @@ class WebsiteRequestBudget:
                         error,
                         self.clock(),
                         engine_id=engine_id or error.engine,
-                        origin_only=not still_current,
+                        check_current=is_current,
                     )
                 raise
             else:
-                still_current = (
-                    True if is_current is None else bool(await database_call(is_current))
-                )
-                if not auxiliary and still_current:
-                    await database_call(self.succeeded)
+                if not auxiliary:
+                    await database_call(self.succeeded, check_current=is_current)
 
-    def view(self, website_id):
+    def view(self, website_id, *, auxiliary=False):
         with Session(self.engine) as session:
-            return request_state(session, website_id, self.clock())
+            return request_state(session, website_id, self.clock(), auxiliary=auxiliary)
 
-    def view_detail(self, website_id, *, manual=False):
+    def view_detail(self, website_id, *, manual=False, auxiliary=False):
         with Session(self.engine) as session:
-            return request_state_detail(session, website_id, self.clock(), manual=manual)
+            return request_state_detail(
+                session, website_id, self.clock(), manual=manual, auxiliary=auxiliary
+            )

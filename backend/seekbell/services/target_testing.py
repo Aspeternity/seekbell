@@ -1,6 +1,7 @@
 """Explicit target tests have separate history and never change automatic deduplication."""
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 
@@ -34,6 +35,13 @@ class TargetTesting:
         if not 0 < timeout <= 10:
             raise ValueError("Target test timeout must be between 0 and 10 seconds")
         self.timeout = timeout
+        self._in_flight_lock = threading.Lock()
+        self._in_flight: set[str] = set()
+
+    def in_flight_ids(self) -> frozenset[str]:
+        """Snapshot IDs currently in flight in this process."""
+        with self._in_flight_lock:
+            return frozenset(self._in_flight)
 
     def validate(self, target, revision):
         if target is None or target.deleted_at is not None:
@@ -84,6 +92,8 @@ class TargetTesting:
     def _finish(self, key: str, result: SendResult):
         with write_session(self.engine) as session:
             attempt = session.get(self.record_type, key)
+            if attempt is None:
+                return
             attempt.result, attempt.error_code = result.status, result.code
             attempt.finished_at = self.clock()
 
@@ -91,21 +101,27 @@ class TargetTesting:
         key, snapshot, payload = await database_call(self._start, target_id, key, revision)
         if snapshot is None:
             return key
-        notifier = self.notifiers.get(snapshot["kind"])
-        result = SendResult(status="permanent_error", code="unsupported_notifier")
-        if notifier:
-            try:
-                result = await asyncio.wait_for(
-                    notifier.send(snapshot, payload), timeout=self.timeout
-                )
-                if not isinstance(result, SendResult):
-                    result = SendResult(status="unknown", code="invalid_notifier_result")
-            except TimeoutError:
-                result = SendResult(status="unknown", code="send_timeout")
-            except Exception:
-                result = SendResult(status="unknown", code="send_exception")
-        await database_call(self._finish, key, result)
-        return key
+        with self._in_flight_lock:
+            self._in_flight.add(key)
+        try:
+            notifier = self.notifiers.get(snapshot["kind"])
+            result = SendResult(status="permanent_error", code="unsupported_notifier")
+            if notifier:
+                try:
+                    result = await asyncio.wait_for(
+                        notifier.send(snapshot, payload), timeout=self.timeout
+                    )
+                    if not isinstance(result, SendResult):
+                        result = SendResult(status="unknown", code="invalid_notifier_result")
+                except TimeoutError:
+                    result = SendResult(status="unknown", code="send_timeout")
+                except Exception:
+                    result = SendResult(status="unknown", code="send_exception")
+            await database_call(self._finish, key, result)
+            return key
+        finally:
+            with self._in_flight_lock:
+                self._in_flight.discard(key)
 
     def get_result(self, key: str) -> dict:
         with Session(self.engine) as session:

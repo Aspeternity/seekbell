@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
@@ -47,6 +48,11 @@ from seekbell.services.runtime_state import (
 from seekbell.services.task_websites import applies_to
 from seekbell.sites.hotlists import HOTLIST_SOURCES
 
+# Bounded DB-side window for recent uncompleted manual/alert sends (max notifier timeout is 10s).
+# Historical crash orphans older than this window and not in the live process registry never
+# permanently block full website deletion.
+INFLIGHT_DELIVERY_WINDOW = 30.0
+
 
 class WebsiteRemovalConflict(Exception):
     pass
@@ -67,21 +73,34 @@ def _linked_tasks(session: Session, website_id: str) -> list[dict]:
     ]
 
 
-def _manual_delivery_ids(session: Session, website_id: str, outbox_ids: set[str]) -> list[str]:
-    matched: list[str] = []
+def _manual_delivery_rows(
+    session: Session, website_id: str, outbox_ids: set[str]
+) -> list[ManualDelivery]:
+    matched: list[ManualDelivery] = []
     for row in session.scalars(select(ManualDelivery)):
         if row.source_event_id in outbox_ids:
-            matched.append(row.id)
+            matched.append(row)
             continue
         payload = row.payload if isinstance(row.payload, dict) else {}
         post = payload.get("post") if isinstance(payload.get("post"), dict) else {}
         if payload.get("website_id") == website_id or post.get("website_id") == website_id:
-            matched.append(row.id)
+            matched.append(row)
     return matched
 
 
-def _active_leased_count(session: Session, website_id: str, now: float) -> int:
-    return int(
+def _active_inflight_deliveries(
+    session: Session,
+    website_id: str,
+    source_id: str,
+    now: float,
+    *,
+    outbox_ids: set[str] | None = None,
+    manual_rows: list[ManualDelivery] | None = None,
+    active_manual_ids: Collection[str] = (),
+    active_alert_ids: Collection[str] = (),
+) -> dict[str, int]:
+    """Count genuinely in-flight Outbox, ManualDelivery, and AlertDelivery sends for one site."""
+    outbox_leased = int(
         session.scalar(
             select(func.count())
             .select_from(Outbox)
@@ -93,12 +112,56 @@ def _active_leased_count(session: Session, website_id: str, now: float) -> int:
         )
         or 0
     )
+    cutoff = now - INFLIGHT_DELIVERY_WINDOW
+    manual_set = set(active_manual_ids)
+    alert_set = set(active_alert_ids)
+
+    if manual_rows is None:
+        ids = (
+            outbox_ids
+            if outbox_ids is not None
+            else set(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
+        )
+        manual_rows = _manual_delivery_rows(session, website_id, ids)
+    manual_inflight = 0
+    for row in manual_rows:
+        if (
+            row.finished_at is None
+            and row.result == "unknown"
+            and row.error_code == "send_not_completed"
+            and (row.id in manual_set or (row.started_at is not None and row.started_at > cutoff))
+        ):
+            manual_inflight += 1
+
+    source_component = "source:" + source_id
+    alert_rows = session.scalars(
+        select(AlertDelivery)
+        .join(SystemEvent, SystemEvent.id == AlertDelivery.event_id)
+        .where(
+            SystemEvent.component == source_component,
+            AlertDelivery.finished_at.is_(None),
+            AlertDelivery.result == "unknown",
+            AlertDelivery.error_code == "alert_not_completed",
+        )
+    ).all()
+    alert_inflight = 0
+    for row in alert_rows:
+        if row.id in alert_set or (row.started_at is not None and row.started_at > cutoff):
+            alert_inflight += 1
+
+    total = outbox_leased + manual_inflight + alert_inflight
+    return {
+        "outbox": outbox_leased,
+        "manual": manual_inflight,
+        "alerts": alert_inflight,
+        "total": total,
+    }
 
 
 def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str, int]:
     source_component = "source:" + source_id
     outbox_ids = set(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
-    manual_ids = _manual_delivery_ids(session, website_id, outbox_ids)
+    manual_rows = _manual_delivery_rows(session, website_id, outbox_ids)
     posts = int(
         session.scalar(select(func.count()).select_from(Post).where(Post.website_id == website_id))
         or 0
@@ -145,7 +208,7 @@ def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str,
         )
         or 0
     )
-    manual_deliveries = len(manual_ids)
+    manual_deliveries = len(manual_rows)
     source_runs = int(
         session.scalar(
             select(func.count()).select_from(SourceRun).where(SourceRun.source_id == source_id)
@@ -166,14 +229,34 @@ def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str,
         )
         or 0
     )
-    system_events = int(
-        session.scalar(
-            select(func.count())
-            .select_from(SystemEvent)
-            .where(SystemEvent.component == source_component)
-        )
-        or 0
+    sys_event_ids = list(
+        session.scalars(select(SystemEvent.id).where(SystemEvent.component == source_component))
     )
+    alert_deliveries = (
+        int(
+            session.scalar(
+                select(func.count())
+                .select_from(AlertDelivery)
+                .where(AlertDelivery.event_id.in_(sys_event_ids))
+            )
+            or 0
+        )
+        if sys_event_ids
+        else 0
+    )
+    delivery_attempts = (
+        int(
+            session.scalar(
+                select(func.count())
+                .select_from(DeliveryAttempt)
+                .where(DeliveryAttempt.event_id.in_(outbox_ids))
+            )
+            or 0
+        )
+        if outbox_ids
+        else 0
+    )
+    system_events = len(sys_event_ids)
     hotlist_snapshots = int(
         session.scalar(
             select(func.count())
@@ -195,11 +278,13 @@ def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str,
         "task_evaluations": task_evaluations,
         "outbox": outbox_count,
         "pending_outbox": pending_outbox,
+        "delivery_attempts": delivery_attempts,
         "delivered_posts": delivered_posts,
         "manual_deliveries": manual_deliveries,
         "source_runs": source_runs,
         "probes": source_probes + hotlist_probes,
         "system_events": system_events,
+        "alert_deliveries": alert_deliveries,
         "hotlist_snapshots": hotlist_snapshots,
         "seen_posts": seen_posts,
     }
@@ -210,17 +295,26 @@ def _confirmation_token(
     state_generation: int,
     hotlist_generation: int,
     linked_tasks: list[dict],
+    counts: dict[str, int],
 ) -> str:
     payload = {
         "website_id": website_id,
         "source_generation": state_generation,
         "hotlist_generation": hotlist_generation,
         "linked_tasks": [item["id"] for item in linked_tasks],
+        "counts": counts,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def remove_preview(engine, website_id: str, *, at: float) -> dict:
+def remove_preview(
+    engine,
+    website_id: str,
+    *,
+    at: float,
+    active_manual_ids: Collection[str] = (),
+    active_alert_ids: Collection[str] = (),
+) -> dict:
     with Session(engine) as session:
         session.connection().exec_driver_sql("BEGIN")
         if session.get(WebsiteInstallation, website_id) is None:
@@ -231,7 +325,14 @@ def remove_preview(engine, website_id: str, *, at: float) -> dict:
         rt = session.get(HotlistRuntimeState, website_id)
         hl_gen = int(rt.state_generation or 1) if rt is not None else 1
         linked = _linked_tasks(session, website_id)
-        leased = _active_leased_count(session, website_id, at)
+        inflight = _active_inflight_deliveries(
+            session,
+            website_id,
+            source.id,
+            at,
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
+        )
         counts = _site_counts(session, website_id, source.id)
         wait = request_state_detail(session, website_id, at)
         return {
@@ -239,8 +340,9 @@ def remove_preview(engine, website_id: str, *, at: float) -> dict:
             "name": website.name,
             "linked_tasks": linked,
             "can_remove": len(linked) == 0,
-            "active_leased_deliveries": leased,
-            "can_delete_data": len(linked) == 0 and leased == 0,
+            "active_leased_deliveries": inflight["total"],
+            "in_flight_deliveries": inflight,
+            "can_delete_data": len(linked) == 0 and inflight["total"] == 0,
             "counts": counts,
             "total_records": sum(
                 counts[k]
@@ -259,7 +361,7 @@ def remove_preview(engine, website_id: str, *, at: float) -> dict:
             "site_cooldown_preserved": bool(wait["site_limit_until"] > at),
             "site_cooldown_until": wait["site_limit_until"] or None,
             "confirmation": _confirmation_token(
-                website_id, int(state.state_generation or 1), hl_gen, linked
+                website_id, int(state.state_generation or 1), hl_gen, linked, counts
             ),
         }
 
@@ -271,6 +373,8 @@ def remove_website_data(
     delete_data: bool = False,
     confirmation: str | None = None,
     at: float,
+    active_manual_ids: Collection[str] = (),
+    active_alert_ids: Collection[str] = (),
 ) -> dict:
     """Atomically execute Option A (config-only) or Option B (full site business data purge)."""
     with write_session(engine) as session:
@@ -315,21 +419,36 @@ def remove_website_data(
                 "deleted": {},
             }
 
-        expected_token = _confirmation_token(website_id, src_gen, hl_gen, linked)
+        counts = _site_counts(session, website_id, source.id)
+        expected_token = _confirmation_token(website_id, src_gen, hl_gen, linked, counts)
         if not confirmation or confirmation != expected_token:
-            raise WebsiteRemovalConflict("删除确认信息无效或网站状态已变更，请重新确认后再删除。")
-        if _active_leased_count(session, website_id, at) > 0:
             raise WebsiteRemovalConflict(
-                "该网站当前有正在发送中的通知，请等待发送完成后再执行完整删除。"
+                "待删除数据已发生变化或确认信息已过期，请刷新统计后重新确认。"
+            )
+
+        outbox_ids = list(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
+        outbox_id_set = set(outbox_ids)
+        manual_rows = _manual_delivery_rows(session, website_id, outbox_id_set)
+        inflight = _active_inflight_deliveries(
+            session,
+            website_id,
+            source.id,
+            at,
+            outbox_ids=outbox_id_set,
+            manual_rows=manual_rows,
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
+        )
+        if inflight["total"] > 0:
+            raise WebsiteRemovalConflict(
+                "该网站当前有正在发送中的通知或告警，请等待发送完成后再执行完整删除。"
             )
 
         website.enabled = False
         source.enabled = False
         source_component = "source:" + source.id
 
-        outbox_ids = list(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
-        outbox_id_set = set(outbox_ids)
-        manual_ids = _manual_delivery_ids(session, website_id, outbox_id_set)
+        manual_ids = [row.id for row in manual_rows]
         sys_event_ids = list(
             session.scalars(select(SystemEvent.id).where(SystemEvent.component == source_component))
         )

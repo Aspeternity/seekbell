@@ -21,7 +21,7 @@ from seekbell.db.models import (
 )
 from seekbell.services.alerts import CLOSE_REASONS, close_fault
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
-from seekbell.services.request_budget import clear_engine_backoff
+from seekbell.services.request_budget import clear_engine_backoff, request_state_detail
 
 
 def get_hotlist_runtime_state(session: Session, website_id: str) -> HotlistRuntimeState:
@@ -107,7 +107,9 @@ def reset_hotlist_cycle(
         if probe.status == "failure":
             probe.next_attempt_at = min(probe.next_attempt_at, at)
 
-    wait = clear_engine_backoff(session, website_id, now=at)
+    # Hotlist local failures live independently in HotlistService / HotlistProbe; never wipe
+    # RSS's WebsiteRequestState.engine_backoff_* when resetting or switching hotlists.
+    wait = request_state_detail(session, website_id, at, auxiliary=True)
     session.flush()
     return {
         "website_id": website_id,
@@ -116,6 +118,52 @@ def reset_hotlist_cycle(
         "reason": reason,
         "wait": wait,
     }
+
+
+def source_cycle_matches(
+    session: Session,
+    source_id: str,
+    *,
+    expected_generation: int,
+    expected_engine_id: str | None = None,
+    require_installed: bool = True,
+) -> bool:
+    """In-transaction check whether an RSS source cycle is still current."""
+    source = session.get(Source, source_id)
+    state = session.get(SourceState, source_id)
+    if source is None or state is None:
+        return False
+    if require_installed and session.get(WebsiteInstallation, source.website_id) is None:
+        return False
+    if int(state.state_generation or 1) != expected_generation:
+        return False
+    if expected_engine_id is not None:
+        rss_id, _ = website_engine_settings(session, source.website_id)
+        if rss_id != expected_engine_id:
+            return False
+    return True
+
+
+def hotlist_cycle_matches(
+    session: Session,
+    website_id: str,
+    *,
+    expected_generation: int,
+    expected_engine_id: str | None = None,
+    require_installed: bool = True,
+) -> bool:
+    """In-transaction check whether a hotlist runtime cycle is still current."""
+    if require_installed and session.get(WebsiteInstallation, website_id) is None:
+        return False
+    row = session.get(HotlistRuntimeState, website_id)
+    current_gen = int(row.state_generation or 1) if row is not None else 1
+    if current_gen != expected_generation:
+        return False
+    if expected_engine_id is not None:
+        _, effective_id = resolve_hotlist_engine(session, website_id)
+        if effective_id != expected_engine_id:
+            return False
+    return True
 
 
 def is_source_cycle_current(
@@ -127,19 +175,13 @@ def is_source_cycle_current(
     require_installed: bool = True,
 ) -> bool:
     with Session(engine) as session:
-        source = session.get(Source, source_id)
-        state = session.get(SourceState, source_id)
-        if source is None or state is None:
-            return False
-        if require_installed and session.get(WebsiteInstallation, source.website_id) is None:
-            return False
-        if int(state.state_generation or 1) != expected_generation:
-            return False
-        if expected_engine_id is not None:
-            rss_id, _ = website_engine_settings(session, source.website_id)
-            if rss_id != expected_engine_id:
-                return False
-        return True
+        return source_cycle_matches(
+            session,
+            source_id,
+            expected_generation=expected_generation,
+            expected_engine_id=expected_engine_id,
+            require_installed=require_installed,
+        )
 
 
 def is_hotlist_cycle_current(
@@ -151,14 +193,10 @@ def is_hotlist_cycle_current(
     require_installed: bool = True,
 ) -> bool:
     with Session(engine) as session:
-        if require_installed and session.get(WebsiteInstallation, website_id) is None:
-            return False
-        row = session.get(HotlistRuntimeState, website_id)
-        current_gen = int(row.state_generation or 1) if row is not None else 1
-        if current_gen != expected_generation:
-            return False
-        if expected_engine_id is not None:
-            _, effective_id = resolve_hotlist_engine(session, website_id)
-            if effective_id != expected_engine_id:
-                return False
-        return True
+        return hotlist_cycle_matches(
+            session,
+            website_id,
+            expected_generation=expected_generation,
+            expected_engine_id=expected_engine_id,
+            require_installed=require_installed,
+        )
