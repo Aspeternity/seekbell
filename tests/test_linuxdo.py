@@ -192,9 +192,21 @@ def test_linuxdo_api_installation_capabilities_periods_and_task_isolation(tmp_pa
         assert site["interval"] == 60 and not site["enabled"]
         assert (
             client.put(
-                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 10}
+                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 9}
             ).status_code
             == 422
+        )
+        assert (
+            client.put(
+                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 10}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                "/api/manage/websites/linuxdo", json={"enabled": False, "interval": 60}
+            ).status_code
+            == 200
         )
         key = target(client)
         values = {**task_values(key), "website_id": "linuxdo"}

@@ -542,7 +542,8 @@ def test_h04_request_budget_atomic_generation_check_and_rss_hotlist_isolation(tm
 
         asyncio.run(run_hotlist_during_rss_engine_backoff())
 
-        # RSS reset clears ONLY RSS engine_backoff_until, preserving site_cooldown / Retry-After.
+        # RSS reset clears ALL local backoff (engine_backoff + site_cooldown),
+        # while independently preserving ONLY explicit server Retry-After.
         now[0] += 10
         budget.failed(
             SourceFailure("access_challenge", retry_after=240, engine=ENGINE_HTTPX),
@@ -554,8 +555,8 @@ def test_h04_request_budget_atomic_generation_check_and_rss_hotlist_isolation(tm
         with Session(app.state.engine) as session:
             req_after_rss = session.get(WebsiteRequestState, "linuxdo")
             assert req_after_rss.engine_backoff_until == 0
+            assert req_after_rss.site_cooldown_until == 0
             assert req_after_rss.retry_after_until == now[0] + 240
-            assert req_after_rss.site_cooldown_until > now[0]
 
         # --- Part B: Atomic in-transaction generation check prevents TOCTOU race ---
         # Clear cooldown to test stale failed/succeeded racing with an engine reset.
@@ -1111,47 +1112,32 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                             assert detail["code"] is None, f"Unexpected idle code for {kwargs}"
                             assert detail["reason"] is None
 
-                    # --- Part B: HTTP 429 WITHOUT Retry-After blocks ALL 4 paths uniformly ---
-                    # Record 2nd 429 so rate_limit_until = now + 120 (> 60s manual quota).
+                    # --- Part B: Local 429 without Retry-After backs off background paths,
+                    #     does NOT block manual tests (2s cooldown), and resets cleanly ---
                     budget.failed(SourceFailure("http_429"), now[0] - 70)
                     budget.failed(SourceFailure("http_429"), now[0])
                     expected_429_until = now[0] + 120
 
                     with Session(app.state.engine) as session:
-                        for kwargs in (
-                            {},
-                            {"auxiliary": True},
-                            {"manual": True},
-                            {"manual": True, "auxiliary": True},
-                        ):
+                        for kwargs in ({}, {"auxiliary": True}):
                             detail = request_state_detail(session, "linuxdo", now[0], **kwargs)
                             assert detail["until"] == expected_429_until, f"Mismatch for {kwargs}"
                             assert detail["reason"] == "rate_limit", f"Mismatch for {kwargs}"
                             assert detail["code"] == "http_429", f"Mismatch for {kwargs}"
-                            assert detail["site_limit_until"] == expected_429_until
-                            assert detail["site_limit_reason"] == "rate_limit"
+                            assert detail["site_limit_until"] == 0.0
+                        # Manual branch is NOT blocked by local no-header 429!
+                        man_detail = request_state_detail(session, "linuxdo", now[0], manual=True)
+                        assert man_detail["until"] <= now[0] and man_detail["reason"] is None
 
-                    # 1) Background RSS blocked
+                    # 1) Background RSS & hotlist back off normally
                     assert (await runner.run_once()).status == "backoff"
-                    # 2) Background hotlist deferred
                     hl_key, _, hl_task, _ = await hotlists._ensure("linuxdo", "hot")
                     assert hl_task is None
                     assert hotlists.states[hl_key]["deferred"] is True
                     assert hotlists.states[hl_key]["error_code"] == "http_429"
                     assert hotlists.states[hl_key]["next_attempt_at"] == expected_429_until
-                    # 3) Manual RSS connection test blocked by 429 (NOT allowed to bypass!)
-                    with pytest.raises(source_probe.ProbeConflict) as rss_err:
-                        await source_probe.check(runner)
-                    assert rss_err.value.retry_after == 120
-                    assert "429" in str(rss_err.value)
-                    # 4) Manual hotlist connection test blocked by 429 (NOT allowed to bypass!)
-                    with pytest.raises(source_probe.ProbeConflict) as hl_err:
-                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
-                    assert hl_err.value.retry_after == 120
-                    assert "429" in str(hl_err.value)
-                    assert calls == [], "No network call allowed during active HTTP 429 limit"
 
-                    # Operations status & UI wait labels reflect 429 consistently on RSS & hotlist.
+                    # Operations status shows active 429 backoff truthfully before reset.
                     ops = operations.status(
                         app.state.engine,
                         {
@@ -1170,24 +1156,28 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                     assert ld_src["schedule"]["label"] == "站点 429 限流"
                     ld_hl = next(r for r in ops["hotlists"] if r["website_id"] == "linuxdo")
                     assert ld_hl["wait"]["reason"] == "rate_limit"
-                    assert ld_hl["wait"]["site_limit_label"] == "站点 429 限流"
                     hot_node = next(item for item in ld_hl["lists"] if item["period"] == "hot")
                     assert hot_node["label"] == "站点 429 限流"
 
-                    # Resetting RSS and hotlist MUST preserve active 429 limit across all 4 paths.
+                    # Manual hotlist test is not blocked by local 429 and uses 2s cooldown.
+                    hl_during_429 = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_during_429["status"] == "success"
+                    assert hl_during_429["next_attempt_at"] == now[0] + 2
+                    with pytest.raises(source_probe.ProbeConflict) as err_2s:
+                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert err_2s.value.retry_after == 2
+
+                    # Manual reset clears local 429 backoff cleanly!
                     with write_session(app.state.engine) as session:
                         reset_source_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
                         reset_hotlist_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
-                    with pytest.raises(source_probe.ProbeConflict) as rss_err_after_reset:
-                        await source_probe.check(runner)
-                    assert rss_err_after_reset.value.retry_after == 120
-                    with pytest.raises(source_probe.ProbeConflict) as hl_err_after_reset:
-                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
-                    assert hl_err_after_reset.value.retry_after == 120
+                    with Session(app.state.engine) as session:
+                        row = session.get(WebsiteRequestState, "linuxdo")
+                        assert row.rate_limit_until == 0
 
-                    # --- Part C: Auxiliary hotlist 503 + Retry-After honors Retry-After globally
-                    #     without polluting RSS engine_backoff ---
-                    now[0] += 130
+                    # --- Part C: Auxiliary 503 + Retry-After enforces explicit Retry-After
+                    #     globally without polluting RSS engine_backoff, surviving resets ---
+                    now[0] += 10
                     mode[0] = "503_retry_after"
                     hl_503 = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
                     assert hl_503["status"] == "failure" and hl_503["code"] == "http_503"
@@ -1210,6 +1200,7 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                             detail = request_state_detail(session, "linuxdo", now[0], **kwargs)
                             assert detail["until"] == now[0] + 180
                             assert detail["reason"] == "server_retry_after"
+                            assert detail["site_limit_until"] == now[0] + 180
 
                     with pytest.raises(source_probe.ProbeConflict) as rss_ra:
                         await source_probe.check(runner)
@@ -1218,11 +1209,18 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                         await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
                     assert hl_ra.value.retry_after == 180 and "来源要求" in str(hl_ra.value)
 
-                    # --- Part D: Local engine_backoff vs site_cooldown safety boundaries ---
+                    # Even after manual reset, explicit server Retry-After stays preserved.
+                    with write_session(app.state.engine) as session:
+                        reset_source_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
+                        reset_hotlist_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
+                    with pytest.raises(source_probe.ProbeConflict) as rss_ra_after:
+                        await source_probe.check(runner)
+                    assert rss_ra_after.value.retry_after == 180
+
+                    # --- Part D: engine_backoff vs site_cooldown + uniform 2s probes ---
                     now[0] += 200
                     mode[0] = "ok"
-                    # D1: RSS engine-local fault (cdp_connect_failed) -> NOT a site limit;
-                    #     does NOT block background hotlist or manual RSS/hotlist tests.
+                    # D1: RSS engine-local fault does not block hotlist or manual tests.
                     budget.failed(
                         SourceFailure("cdp_connect_failed", engine=ENGINE_CLOAKBROWSER),
                         now[0],
@@ -1238,21 +1236,20 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                         assert man_wait["until"] <= now[0] and man_wait["reason"] is None
                         assert man_wait["engine_backoff_until"] == 0.0
 
-                    # Manual hotlist test succeeds during RSS engine_backoff (isolated).
                     hl_ok = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
                     assert hl_ok["status"] == "success"
                     assert hl_ok["wait_reason"] == "manual_cooldown"
                     assert hl_ok["wait_label"] == "手动测试冷却"
-                    # RSS engine_backoff remains intact after auxiliary hotlist test.
+                    assert hl_ok["next_attempt_at"] == now[0] + 2
                     with Session(app.state.engine) as session:
                         assert (
                             session.get(WebsiteRequestState, "linuxdo").engine_backoff_until
                             > now[0]
                         )
 
-                    # D2: access_challenge (site_cooldown) blocks auto RSS & auto hotlist (300s),
-                    #     while preserving the 60s manual verification boundary!
-                    now[0] += 70
+                    # D2: access_challenge (site_cooldown) backs off auto RSS & hotlist,
+                    #     while manual tests enforce only 2s local cooldown.
+                    now[0] += 5
                     budget.failed(SourceFailure("access_challenge"), now[0])
                     with Session(app.state.engine) as session:
                         auto_rss = request_state_detail(session, "linuxdo", now[0])
@@ -1261,11 +1258,8 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                         assert auto_rss["reason"] == "site_cooldown"
                         assert auto_hl["reason"] == "site_cooldown"
                         assert man_view["until"] <= now[0] and man_view["reason"] is None
-                        assert man_view["site_limit_until"] == now[0] + 300
-                        assert man_view["site_limit_reason"] == "site_cooldown"
+                        assert man_view["site_limit_until"] == 0.0
 
-                    # Manual hotlist test can verify recovery after 60s manual cooldown,
-                    # without clearing RSS's automatic site_cooldown.
                     hl_probe_ok = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
                     assert hl_probe_ok["status"] == "success"
                     with Session(app.state.engine) as session:
@@ -1274,40 +1268,35 @@ def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
                             == now[0] + 300
                         )
 
-                    # After 60s manual cooldown, manual RSS test can verify recovery and clear it.
-                    now[0] += 60
+                    # After uniform 2s cooldown, manual RSS test verifies and clears it.
+                    now[0] += 2
                     rss_probe_ok = await source_probe.check(runner)
                     assert rss_probe_ok["status"] == "success"
                     assert rss_probe_ok["wait_reason"] == "manual_cooldown"
-                    assert rss_probe_ok["wait_label"] == "手动测试冷却"
+                    assert rss_probe_ok["next_attempt_at"] == now[0] + 2
                     with Session(app.state.engine) as session:
                         assert session.get(WebsiteRequestState, "linuxdo").site_cooldown_until == 0
 
-                    # --- Part E: Manual hotlist 429 without Retry-After blocks all 4 paths ---
-                    now[0] += 70
-                    budget.failed(SourceFailure("http_429"), now[0] - 65)
+                    # --- Part E: Manual hotlist 429 without Retry-After sets 2s manual cooldown ---
+                    now[0] += 5
                     mode[0] = "429_no_header"
                     hl_429 = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
                     assert hl_429["status"] == "failure" and hl_429["code"] == "http_429"
-                    assert hl_429["next_attempt_at"] == now[0] + 120
-                    assert hl_429["wait_reason"] == "rate_limit"
-                    assert hl_429["wait_label"] == "站点 429 限流"
-
-                    # Immediate manual RSS test waits full 120s (429), not 60s manual quota.
+                    assert hl_429["next_attempt_at"] == now[0] + 2
+                    assert hl_429["wait_reason"] == "manual_cooldown"
                     with pytest.raises(source_probe.ProbeConflict) as rss_after_hl_429:
                         await source_probe.check(runner)
-                    assert rss_after_hl_429.value.retry_after == 120
-                    assert "429" in str(rss_after_hl_429.value)
-                    # Background RSS & hotlist are also blocked until now + 120.
+                    assert rss_after_hl_429.value.retry_after == 2
+                    # Background RSS & hotlist back off for 60s (1st 429) while manual stays 2s.
                     with pytest.raises(SourceDeferred) as bg_rss_429:
                         async with budget.request("linuxdo"):
                             pass
-                    assert bg_rss_429.value.next_attempt_at == now[0] + 120
+                    assert bg_rss_429.value.next_attempt_at == now[0] + 60
                     assert bg_rss_429.value.code == "http_429"
                     with pytest.raises(SourceDeferred) as bg_hl_429:
                         async with budget.request("linuxdo", auxiliary=True):
                             pass
-                    assert bg_hl_429.value.next_attempt_at == now[0] + 120
+                    assert bg_hl_429.value.next_attempt_at == now[0] + 60
                     assert bg_hl_429.value.code == "http_429"
                 finally:
                     await hotlists.aclose()

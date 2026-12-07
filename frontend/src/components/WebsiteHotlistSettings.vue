@@ -157,10 +157,7 @@ function triggerHotlistTest() {
   const draftHint = hasUnsavedHotlistEngine.value
     ? `当前表单中的热榜引擎草稿尚未保存，本次仍使用已保存配置。`
     : ''
-  const limitHint =
-    props.websiteId === 'linuxdo'
-      ? '每 60 秒最多测试一次，仍遵守站点 429 限流与 Retry-After 等待时间。'
-      : ''
+  const limitHint = '每 2 秒最多测试一次，仍遵守服务端明确返回的 Retry-After。'
   confirmAction(
     `测试 ${props.websiteName || props.websiteId} ${periodLabel}热榜连接？`,
     `将使用已保存的热榜引擎「${engineLabel(savedEffectiveHotlistEngine.value)}」${followHint}检查数据获取与解析。${draftHint}${limitHint}不影响正式热榜缓存、刷新计划与新帖采集。`,
@@ -302,10 +299,8 @@ function minutes(id: string, event: Event) {
       </div>
       <p class="field-help">
         实际使用已保存引擎：<strong>{{ engineLabel(savedEffectiveHotlistEngine) }}</strong
-        >{{ savedHotlistSetting === 'follow' ? '（跟随新帖）' : '' }}。<template
-          v-if="websiteId === 'linuxdo'"
-          >与新帖连接测试共用 60 秒手动冷却，遵守站点 429 限流与 Retry-After 等待时间。</template
-        >
+        >{{ savedHotlistSetting === 'follow' ? '（跟随新帖）' : '' }}。每 2
+        秒最多测试一次，遵守服务端 Retry-After。
       </p>
       <div v-if="hasUnsavedHotlistEngine" class="info-note hotlist-draft-warn" role="status">
         <Icon name="alert" :size="16" />

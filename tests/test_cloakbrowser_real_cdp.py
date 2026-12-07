@@ -456,6 +456,54 @@ class _LocalTestHttpServer:
                     "</head><body>Redirecting to large feed…</body></html>"
                 ).encode()
                 await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/intermediate-403-to-rss":
+                html = (
+                    b"<!doctype html><html><head><title>Just a moment...</title></head>"
+                    b"<body><script>"
+                    b"setTimeout(() => window.location.replace('/rss.xml'), 250);"
+                    b"</script></body></html>"
+                )
+                resp = (
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/html; charset=utf-8\r\n"
+                    b"cf-mitigated: challenge\r\n"
+                    + f"Content-Length: {len(html)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + html
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif path == "/slow-js-redirect-json":
+                # Delayed longer than old 3s/5s caps to prove full fetch_timeout is respected.
+                html = (
+                    b"<!doctype html><html><head><title>Preparing feed</title></head>"
+                    b"<body><script>"
+                    b"setTimeout(() => window.location.replace('/hotlist.json'), 3600);"
+                    b"</script></body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif path == "/hanging-challenge-403":
+                html = (
+                    b"<!doctype html><html><head><title>Just a moment...</title></head>"
+                    b"<body><script>window.__stalled = true;</script>"
+                    b"Checking your browser before accessing.</body></html>"
+                )
+                resp = (
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/html; charset=utf-8\r\n"
+                    b"cf-mitigated: challenge\r\n"
+                    b"Retry-After: 45\r\n"
+                    + f"Content-Length: {len(html)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + html
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif path == "/challenge-title-json":
+                payload = json.dumps(
+                    {"items": [{"id": 77, "title": "Just a moment... cf-chl-opt discussion"}]}
+                ).encode("utf-8")
+                await self._send_fixed(writer, 200, "application/json; charset=utf-8", payload)
             else:
                 await self._send_fixed(writer, 404, "text/plain", b"not found")
         except Exception:
@@ -593,8 +641,9 @@ def test_real_cdp_dynamic_page_popups_subresources_and_redirects(monkeypatch):
         try:
             baseline_targets = len(await cdp.page_targets())
 
-            # 1. Dynamic JS page triggers window.open popup, allowed same-origin script,
-            #    blocked image resource type, and blocked cross-port internal fetch.
+            # 1. Dynamic JS page triggers window.open popup, normal same-origin script & image
+            #    subresources (now allowed under normal browser lifecycle), and blocked cross-port
+            #    internal SSRF fetch (strictly blocked).
             with pytest.raises(SourceFailure) as exc:
                 await eng.fetch(
                     FetchRequest(
@@ -608,7 +657,7 @@ def test_real_cdp_dynamic_page_popups_subresources_and_redirects(monkeypatch):
             # Primary page stayed alive and reached HTML validation (NOT cdp_connect_failed!)
             assert exc.value.code == "unexpected_content_type"
             assert "/allowed.js" in srv.requests
-            assert "/blocked.png" not in srv.requests
+            assert "/blocked.png" in srv.requests
             assert forbidden.requests == []
             assert eng._active == 0
             targets = await _wait_for_target_baseline(cdp, baseline_targets)
@@ -957,6 +1006,108 @@ def test_real_cdp_external_service_crash_and_recovery(monkeypatch):
             assert res2.status_code == 200
             assert b"Real CDP RSS Entry" in res2.body
             assert eng._active == 0
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_full_browser_lifecycle_intermediate_non200_and_valid_data_first(monkeypatch):
+    """Real Chromium CDP proves:
+    1. Intermediate 403/cf-mitigated HTML page that navigates to 200 RSS completes and succeeds.
+    2. Delayed JS navigation (> old 3s cap) completes within fetch_timeout and succeeds.
+    3. Hanging 403/cf-mitigated challenge page respects fetch_timeout, returns access_challenge +
+       Retry-After, and cleans up all browser targets and concurrency slots.
+    4. HTTP 200 JSON whose content contains challenge keywords succeeds (valid-data-first).
+    """
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        srv = _LocalTestHttpServer()
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 20,
+            "max_concurrency": 1,
+        }
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Intermediate 403 + cf-mitigated HTML transitions via JS to 200 RSS -> SUCCESS
+            res_inter = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/intermediate-403-to-rss",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert res_inter.status_code == 200
+            parsed = parse_rss(res_inter.body)
+            assert len(parsed.entries) == 1
+            assert parsed.entries[0].title == "Real CDP RSS Entry"
+            assert eng._active == 0
+
+            # 2. Delayed JS navigation (3.6s > old 3s cap) completes within fetch_timeout -> SUCCESS
+            res_slow = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/slow-js-redirect-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert res_slow.status_code == 200
+            assert json.loads(res_slow.body)["items"][0]["title"] == "Real CDP Hotlist"
+            assert eng._active == 0
+
+            # 3. Genuine hanging 403/cf-mitigated challenge waits up to fetch_timeout, classifies
+            #    access_challenge with Retry-After=45, and cleans up cleanly.
+            started = time.monotonic()
+            with pytest.raises(SourceFailure) as exc_hang:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/hanging-challenge-403",
+                        expected_format="rss",
+                        website_id="nodeseek",
+                        accept="application/rss+xml",
+                    ),
+                    {**cfg, "fetch_timeout": 10},
+                )
+            elapsed = time.monotonic() - started
+            assert exc_hang.value.code == "access_challenge"
+            assert exc_hang.value.http_status == 403
+            assert exc_hang.value.retry_after == 45
+            assert 8.0 <= elapsed <= 14.0
+            assert eng._active == 0
+
+            # 4. Valid HTTP 200 JSON containing challenge text in a post title -> SUCCESS
+            res_title = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/challenge-title-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert res_title.status_code == 200
+            assert "cf-chl-opt" in json.loads(res_title.body)["items"][0]["title"]
+            assert eng._active == 0
+
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
         finally:
             await eng.aclose()
             await srv.stop()

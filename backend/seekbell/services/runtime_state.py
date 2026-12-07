@@ -21,7 +21,7 @@ from seekbell.db.models import (
 )
 from seekbell.services.alerts import CLOSE_REASONS, close_fault
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
-from seekbell.services.request_budget import clear_engine_backoff, request_state_detail
+from seekbell.services.request_budget import clear_local_backoff
 
 
 def get_hotlist_runtime_state(session: Session, website_id: str) -> HotlistRuntimeState:
@@ -43,8 +43,9 @@ def reset_source_cycle(
 ) -> dict:
     """Start a fresh RSS runtime cycle inside the caller's write transaction.
 
-    Preserves historical posts, runs, rule hits, deliveries, ledgers, existing baseline
-    (unless `mark_baseline=True`), and origin-level site cooldown / 429 / Retry-After.
+    Clears local faults and local scheduling backoff while preserving historical posts,
+    runs, rule hits, deliveries, ledgers, existing baseline (unless `mark_baseline=True`),
+    and explicit server Retry-After.
     """
     if reason not in CLOSE_REASONS:
         raise ValueError(f"Unsupported reset reason: {reason}")
@@ -69,10 +70,12 @@ def reset_source_cycle(
     # Clear local failure backoff from any previous-cycle probe while keeping the probe row
     # intact as old-generation historical evidence (marked stale by state_generation).
     probe = session.get(SourceProbe, source.id)
-    if probe is not None and probe.status == "failure":
+    if probe is not None and probe.status in ("failure", "deferred"):
         probe.next_attempt_at = min(probe.next_attempt_at, at)
 
-    wait = clear_engine_backoff(session, website_id, now=at)
+    wait = clear_local_backoff(
+        session, website_id, now=at, clear_engine_backoff=True, clear_pacing=True
+    )
     session.flush()
     return {
         "website_id": website_id,
@@ -94,7 +97,8 @@ def reset_hotlist_cycle(
 ) -> dict:
     """Start a fresh hotlist runtime cycle inside the caller's write transaction.
 
-    Preserves formal HotlistSnapshot cache rows and origin-level access limits.
+    Clears hotlist local faults and local scheduling backoff while preserving formal
+    HotlistSnapshot cache rows, RSS's independent engine backoff, and explicit server Retry-After.
     """
     if reason not in CLOSE_REASONS:
         raise ValueError(f"Unsupported reset reason: {reason}")
@@ -104,12 +108,14 @@ def reset_hotlist_cycle(
     row.state_reset_reason = reason
 
     for probe in session.scalars(select(HotlistProbe).where(HotlistProbe.website_id == website_id)):
-        if probe.status == "failure":
+        if probe.status in ("failure", "deferred"):
             probe.next_attempt_at = min(probe.next_attempt_at, at)
 
-    # Hotlist local failures live independently in HotlistService / HotlistProbe; never wipe
-    # RSS's WebsiteRequestState.engine_backoff_* when resetting or switching hotlists.
-    wait = request_state_detail(session, website_id, at, auxiliary=True)
+    # Clear local shared site/429 backoff so hotlist recovery/engine switches are not stuck
+    # behind local cooldowns, while preserving RSS's engine_backoff_* and explicit Retry-After.
+    wait = clear_local_backoff(
+        session, website_id, now=at, clear_engine_backoff=False, clear_pacing=False
+    )
     session.flush()
     return {
         "website_id": website_id,

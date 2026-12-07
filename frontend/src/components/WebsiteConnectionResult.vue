@@ -71,7 +71,7 @@ const sourceLine = computed(() => {
       来源请求受限（HTTP 429），{{ historical ? '当时' : '本次' }}连接测试已延后。
     </p>
     <p v-else-if="result.status === 'deferred' && result.code === 'manual_cooldown'">
-      手动连接测试每 60 秒最多一次，{{ historical ? '当时' : '本次' }}连接测试已延后。
+      手动连接测试过于频繁（每 2 秒最多一次），{{ historical ? '当时' : '本次' }}连接测试已延后。
     </p>
     <p v-else-if="result.status === 'deferred'">
       {{ historical ? '当时' : '当前' }}来源正在处理其他请求或等待请求间隔。

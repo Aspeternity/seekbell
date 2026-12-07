@@ -109,11 +109,11 @@ function resetSource(row: SourceRow) {
   if (resetting.has(key)) return
   const cooldownNote =
     row.wait?.site_limit_until && row.wait.site_limit_label
-      ? `注意：当前存在有效站点限制（${row.wait.site_limit_label}，解除于 ${stamp(row.wait.site_limit_until)}），重置后会继续遵守该冷却。`
+      ? `注意：当前存在服务端明确返回的 Retry-After（解除于 ${stamp(row.wait.site_limit_until)}），重置后会继续遵守至到期。`
       : ''
   confirmAction(
     `重置「${row.name}」的新帖运行状态？`,
-    `将清零当前连续失败次数、归档当前活动故障、清除本地引擎故障退避并将状态置为待验证。保留所有网站配置、监控任务、历史帖子、投递记录、去重账本与已建立的基线；不影响热榜、其他网站或后台服务。${cooldownNote}`,
+    `将清零当前连续失败次数、归档当前活动故障、清除本模块产生的本地故障与调度退避并将状态置为待验证。保留所有网站配置、监控任务、历史帖子、投递记录、去重账本与已建立的基线；不影响热榜、其他网站或后台服务。${cooldownNote}`,
     async () => {
       if (resetting.has(key)) return
       resetting.add(key)
@@ -122,7 +122,7 @@ function resetSource(row: SourceRow) {
         refresh()
         if (res.site_cooldown_until) {
           notify(
-            `已重置「${row.name}」新帖运行状态；当前仍有${res.site_cooldown_label || '站点访问冷却'}，解除于 ${stamp(res.site_cooldown_until)}。`,
+            `已重置「${row.name}」新帖运行状态；当前仍有${res.site_cooldown_label || '服务端 Retry-After'}，解除于 ${stamp(res.site_cooldown_until)}。`,
           )
         } else {
           notify(`已重置「${row.name}」新帖运行状态，新周期已进入待验证。`)
@@ -141,11 +141,11 @@ function resetHotlist(site: HotlistSite) {
   if (resetting.has(key)) return
   const cooldownNote =
     site.wait?.site_limit_until && site.wait.site_limit_label
-      ? `注意：当前存在有效站点限制（${site.wait.site_limit_label}，解除于 ${stamp(site.wait.site_limit_until)}），重置后会继续遵守该冷却。`
+      ? `注意：当前存在服务端明确返回的 Retry-After（解除于 ${stamp(site.wait.site_limit_until)}），重置后会继续遵守至到期。`
       : ''
   confirmAction(
     `重置「${site.name}」的社区热榜运行状态？`,
-    `将清零热榜失败计数与本地退避并将状态置为待验证，重新安排热榜刷新。保留已有热榜缓存，不影响新帖采集、其他网站或后台服务。${cooldownNote}`,
+    `将清零热榜失败计数与本模块产生的本地调度退避并将状态置为待验证，重新安排热榜刷新。保留已有热榜缓存，不影响新帖采集、其他网站或后台服务。${cooldownNote}`,
     async () => {
       if (resetting.has(key)) return
       resetting.add(key)
@@ -154,7 +154,7 @@ function resetHotlist(site: HotlistSite) {
         refresh()
         if (res.site_cooldown_until) {
           notify(
-            `已重置「${site.name}」热榜运行状态；当前仍有${res.site_cooldown_label || '站点访问冷却'}，解除于 ${stamp(res.site_cooldown_until)}。`,
+            `已重置「${site.name}」热榜运行状态；当前仍有${res.site_cooldown_label || '服务端 Retry-After'}，解除于 ${stamp(res.site_cooldown_until)}。`,
           )
         } else {
           notify(`已重置「${site.name}」热榜运行状态，新周期已进入待验证。`)

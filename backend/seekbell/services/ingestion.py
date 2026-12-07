@@ -30,6 +30,7 @@ from seekbell.domain.rules import Rule, evaluate
 from seekbell.services.alerts import observe
 from seekbell.services.collectors import website_engine_settings
 from seekbell.services.configuration import identifier, target_snapshot
+from seekbell.services.request_budget import clear_resolved_retry_after, record_retry_after
 from seekbell.services.task_websites import applies_to
 from seekbell.sites.labels import website_label
 
@@ -165,6 +166,8 @@ class Ingestion:
                 source.interval_seconds,
                 self.source_policy.retry_delay(state.failures, retry_after) + max(0, jitter),
             )
+            if retry_after is not None and retry_after > 0:
+                record_retry_after(session, source.website_id, retry_after, at=at, code=code)
             run = SourceRun(source_id=source_id, at=at, status="failure", code=code)
             session.add(run)
             session.flush()
@@ -383,6 +386,8 @@ class Ingestion:
             state.needs_baseline = False
             state.last_attempt_at = state.last_success_at = at
             state.last_error_code = None
+            if source.website_id != "linuxdo":
+                clear_resolved_retry_after(session, source.website_id, at=at)
             state.failures = 0
             state.next_attempt_at = at + source.interval_seconds
             if window:

@@ -13,18 +13,14 @@ from seekbell.db.models import (
     SourceProbe,
     SourceState,
     WebsiteInstallation,
-    WebsiteRequestState,
 )
 from seekbell.db.transactions import database_call, write_session
-from seekbell.domain.delivery import SourcePolicy
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import website_engine_settings
 from seekbell.services.request_budget import (
-    MANUAL_RETRY_GAP,
-    MAX_RETRY_AFTER,
     REQUEST_GAP,
     WAIT_REASON_LABELS,
-    _sync_summary,
+    record_retry_after,
     request_state,
     request_state_detail,
 )
@@ -42,10 +38,10 @@ class ProbeConflict(Exception):
 
 
 def _linuxdo_manual_wait(session: Session, probe, at: float) -> dict:
-    """Unified manual probe wait detail for LINUX DO (Retry-After, 429, 60s quota, 2s gap)."""
+    """Manual probe wait detail for LINUX DO (explicit Retry-After + uniform 2s cooldown/gap)."""
     own = (
         (probe.finished_at if probe.finished_at is not None else probe.started_at)
-        + (MANUAL_RETRY_GAP if probe.status in ("success", "failure") else REQUEST_GAP)
+        + TEST_COOLDOWN_SECONDS
         if probe is not None
         else 0.0
     )
@@ -54,20 +50,15 @@ def _linuxdo_manual_wait(session: Session, probe, at: float) -> dict:
     if until <= at:
         reason, code = None, None
     elif (
-        detail["reason"] in ("server_retry_after", "rate_limit")
+        detail["reason"] == "server_retry_after"
         and detail["until"] > at
         and detail["until"] >= own - 1.0
     ):
-        reason, code = detail["reason"], detail["code"]
+        reason, code = "server_retry_after", "server_retry_after"
     elif (
         detail["until"] >= own
         and detail["reason"] == "manual_cooldown"
-        or (
-            probe is not None
-            and probe.status in ("success", "failure")
-            and own == until
-            and own > at
-        )
+        or (probe is not None and own == until and own > at)
     ):
         reason, code = "manual_cooldown", "manual_cooldown"
     else:
@@ -149,7 +140,8 @@ def probe_view(
 def next_test_at(session, source, state, probe, at):
     if source.website_id == "linuxdo":
         return _linuxdo_manual_wait(session, probe, at)["until"]
-    return max(test_due(state, probe), request_state(session, source.website_id, at)[0])
+    detail = request_state_detail(session, source.website_id, at, manual=True)
+    return max(probe_due(probe), detail["retry_after_until"])
 
 
 def get_probe(engine, website_id, *, at=None):
@@ -219,26 +211,44 @@ def reserve(engine, source_id, at):
         next_at = next_test_at(session, source, state, probe, at)
         if at < next_at:
             delay = next_at - at
-            reason = "连接测试操作过于频繁"
+            reason = f"连接测试操作过于频繁（每 {TEST_COOLDOWN_SECONDS} 秒最多一次）"
             if source.website_id == "linuxdo":
                 wait = _linuxdo_manual_wait(session, probe, at)
-                reason = (
-                    "来源要求稍后再试，连接测试也需等待"
-                    if wait["reason"] == "server_retry_after"
-                    else "来源请求受限（HTTP 429），连接测试也需等待"
-                    if wait["reason"] == "rate_limit"
-                    else "连接测试每 60 秒最多一次"
-                    if wait["reason"] == "manual_cooldown"
-                    else "正在等待同站请求间隔，请稍后重试"
+                if wait["reason"] == "server_retry_after":
+                    code_hint = wait["site_limit_code"]
+                    reason = (
+                        f"来源要求稍后再试（{code_hint}），连接测试也需等待"
+                        if code_hint and code_hint != "server_retry_after"
+                        else "来源要求稍后再试，连接测试也需等待"
+                    )
+                elif wait["reason"] == "manual_cooldown":
+                    reason = f"连接测试操作过于频繁（每 {TEST_COOLDOWN_SECONDS} 秒最多一次）"
+                else:
+                    reason = "正在等待同站请求间隔，请稍后重试"
+            else:
+                detail = request_state_detail(session, source.website_id, at, manual=True)
+                own_base = (
+                    (probe.finished_at if probe.finished_at is not None else probe.started_at)
+                    + TEST_COOLDOWN_SECONDS
+                    if probe is not None
+                    else 0.0
                 )
-            elif (
-                state.failures
-                and state.last_error_code
-                and state.next_attempt_at >= probe_due(probe)
-            ):
-                reason = f"最近采集失败（{state.last_error_code}），来源正在退避"
-            elif probe and probe.status == "failure" and probe.code:
-                reason = f"最近连接测试失败（{probe.code}），来源正在退避"
+                if detail["retry_after_until"] > at and detail["retry_after_until"] >= own_base:
+                    code_hint = detail["site_limit_code"] or (
+                        probe.code if probe and probe.status == "failure" else state.last_error_code
+                    )
+                    reason = (
+                        f"来源要求稍后再试（{code_hint}），连接测试也需等待"
+                        if code_hint and code_hint != "server_retry_after"
+                        else "来源要求稍后再试，连接测试也需等待"
+                    )
+                elif (
+                    probe
+                    and probe.status == "failure"
+                    and probe.code
+                    and probe.next_attempt_at > own_base
+                ):
+                    reason = f"来源要求稍后再试（{probe.code}），连接测试也需等待"
             raise ProbeConflict(f"{reason}；约 {math.ceil(delay)} 秒后可再次测试。", delay)
         rss_engine_id, _ = website_engine_settings(session, source.website_id)
         engine_snap = snapshot_engine(session, rss_engine_id)
@@ -251,7 +261,7 @@ def reserve(engine, source_id, at):
             probe = SourceProbe(source_id=source_id)
             session.add(probe)
         current_gen = int(state.state_generation or 1)
-        cooldown = REQUEST_GAP if source.website_id == "linuxdo" else TEST_COOLDOWN_SECONDS
+        cooldown = TEST_COOLDOWN_SECONDS
         probe.started_at, probe.finished_at = at, None
         probe.next_attempt_at = at + cooldown
         probe.status, probe.code, probe.item_count = "unknown", "check_not_completed", None
@@ -347,9 +357,8 @@ def finish(
                 "site_limit_label": None,
             }
         linuxdo = source.website_id == "linuxdo"
-        cooldown = MANUAL_RETRY_GAP if linuxdo else TEST_COOLDOWN_SECONDS
         probe.finished_at = at
-        probe.next_attempt_at = max(probe.next_attempt_at, at + cooldown)
+        probe.next_attempt_at = max(probe.next_attempt_at, at + TEST_COOLDOWN_SECONDS)
         if expected_generation is not None:
             probe.state_generation = expected_generation
         if metrics:
@@ -370,19 +379,14 @@ def finish(
                 probe.page_ms = error.page_ms
             if error.http_status is not None:
                 probe.http_status = error.http_status
+            if error.retry_after:
+                until = record_retry_after(
+                    session, source.website_id, error.retry_after, at=at, code=error.code
+                )
+                probe.next_attempt_at = max(probe.next_attempt_at, until)
             if linuxdo:
-                row = session.get(WebsiteRequestState, "linuxdo")
-                if error.retry_after:
-                    row.retry_after_until = max(
-                        row.retry_after_until, at + min(MAX_RETRY_AFTER, error.retry_after)
-                    )
-                    _sync_summary(row, at)
                 probe.next_attempt_at = max(
                     probe.next_attempt_at, request_state(session, "linuxdo", at, manual=True)[0]
-                )
-            else:
-                probe.next_attempt_at = max(
-                    probe.next_attempt_at, at + SourcePolicy().retry_delay(1, error.retry_after)
                 )
         else:
             probe.status, probe.code, probe.item_count = "success", None, count

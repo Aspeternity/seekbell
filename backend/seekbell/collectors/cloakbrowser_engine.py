@@ -43,21 +43,15 @@ logger = logging.getLogger(__name__)
 
 MAX_DISCOVERY_BYTES = 64 * 1024
 DEFAULT_QUEUE_WAIT = 2.0
-MAX_CLIENT_NAV_HOPS = 3
-DYNAMIC_LOAD_WAIT_SECONDS = 3.0
-DYNAMIC_REDIRECT_WAIT_SECONDS = 5.0
-DYNAMIC_NETWORKIDLE_WAIT_SECONDS = 1.5
-ERROR_BODY_PEEK_LIMIT = 64 * 1024
+MAX_CLIENT_NAV_HOPS = 12
+LIFECYCLE_POLL_INTERVAL = 0.25
 _META_REFRESH_RE = re.compile(rb'<meta\b[^>]*http-equiv\s*=\s*["\']?refresh["\']?', re.IGNORECASE)
 _CLIENT_NAV_SCRIPT_RE = re.compile(
     rb"(?:window|document|top|self)?\.?location(?:\.href|\.replace|\.assign)?\s*[=(]",
     re.IGNORECASE,
 )
-ALLOWED_SUBRESOURCE_TYPES = frozenset({"document", "stylesheet", "script", "xhr", "fetch"})
-CHALLENGE_SUBRESOURCE_HOSTS = frozenset({"challenges.cloudflare.com"})
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 NUMERIC_HOST_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
-MULTI_PART_TLDS = frozenset({"eu.org", "co.uk", "org.uk", "com.cn", "net.cn", "org.cn"})
 LICENSE_LIMIT_MARKERS = (
     "session limit",
     "concurrent",
@@ -71,17 +65,6 @@ LICENSE_LIMIT_MARKERS = (
 
 def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
-
-
-def _base_domain(hostname: str) -> str:
-    host = hostname.strip().lower().rstrip(".")
-    parts = host.split(".")
-    if len(parts) <= 2:
-        return host
-    tail2 = ".".join(parts[-2:])
-    if tail2 in MULTI_PART_TLDS and len(parts) >= 3:
-        return ".".join(parts[-3:])
-    return tail2
 
 
 def _parse_ip_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -583,22 +566,15 @@ class CloakBrowserEngine(CollectionEngine):
                 and current_host == target_host
                 and current_port == target_port
             )
-        if not is_nav and res_type not in ALLOWED_SUBRESOURCE_TYPES:
-            return False
         if (
             self._allow_local_targets
             and current_host == target_host
             and current_port == target_port
         ):
             return True
-        if _is_private_or_local_host(current_host):
-            return False
-        if current_host in CHALLENGE_SUBRESOURCE_HOSTS and current_port == 443:
-            return True
-        if _is_private_or_local_host(target_host):
-            return False
-        base = _base_domain(target_host)
-        return current_host in (target_host, base) or current_host.endswith("." + base)
+        # Allow normal public browser subresources and subframes while strictly blocking
+        # private, loopback, link-local, metadata, and internal hosts (SSRF boundary).
+        return not _is_private_or_local_host(current_host)
 
     @staticmethod
     def _has_client_redirect_cue(body: bytes) -> bool:
@@ -660,13 +636,11 @@ class CloakBrowserEngine(CollectionEngine):
                 try:
                     context = await browser.new_context(
                         ignore_https_errors=False,
-                        service_workers="block",
                         no_viewport=True,
                     )
                 except TypeError:
                     context = await browser.new_context(
                         ignore_https_errors=False,
-                        service_workers="block",
                     )
 
                 def _is_main_frame_request(req) -> bool:
@@ -1096,50 +1070,14 @@ class CloakBrowserEngine(CollectionEngine):
 
                 headers = extract_headers(raw_headers)
                 status = int(target_resp.status)
-                retry_after = retry_after_seconds(headers.get("retry-after"), self.clock())
                 cur_page_ms = max(0, int((time.monotonic() - page_started) * 1000))
                 cur_total_ms = max(0, int((time.monotonic() - started) * 1000))
+                content_type = headers.get("content-type")
 
-                if headers.get("cf-mitigated", "").lower() == "challenge":
-                    raise SourceFailure(
-                        "access_challenge",
-                        retry_after=retry_after,
-                        engine=self.id,
-                        http_status=status,
-                        duration_ms=cur_total_ms,
-                        connect_ms=connect_ms,
-                        page_ms=cur_page_ms,
-                    )
                 try:
                     declared = int(headers.get("content-length", "0"))
                 except ValueError:
                     declared = 0
-                if status != 200:
-                    err_code = f"http_{status}"
-                    if (
-                        status in (403, 503)
-                        and not oversize.is_set()
-                        and declared <= min(request.max_bytes, ERROR_BODY_PEEK_LIMIT)
-                        and received_bytes[0] <= min(request.max_bytes, ERROR_BODY_PEEK_LIMIT)
-                    ):
-                        with suppress(Exception):
-                            sample_body = await asyncio.wait_for(
-                                target_resp.body(),
-                                timeout=min(1.0, max(0.2, _remaining(deadline))),
-                            )
-                            if isinstance(
-                                sample_body, (bytes, bytearray)
-                            ) and looks_like_challenge_html(bytes(sample_body)):
-                                err_code = "access_challenge"
-                    raise SourceFailure(
-                        err_code,
-                        retry_after=retry_after,
-                        engine=self.id,
-                        http_status=status,
-                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                        connect_ms=connect_ms,
-                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
-                    )
                 if (
                     declared > request.max_bytes
                     or oversize.is_set()
@@ -1153,6 +1091,11 @@ class CloakBrowserEngine(CollectionEngine):
                         connect_ms=connect_ms,
                         page_ms=cur_page_ms,
                     )
+
+                # Non-200 responses with an explicit non-HTML media type cannot transition through
+                # a browser HTML lifecycle; skip body buffering and classify the HTTP error.
+                if status != 200 and content_type and "html" not in content_type.lower():
+                    return status, headers, b""
 
                 rem = _remaining(deadline)
                 if rem <= 0:
@@ -1229,9 +1172,9 @@ class CloakBrowserEngine(CollectionEngine):
                         token in err_lower
                         for token in ("no resource with given identifier", "navigat", "provisional")
                     ):
-                        for candidate in reversed(nav_responses):
-                            if candidate is not target_resp:
-                                return None, None, candidate
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return None, None, candidate
                         nav_response_event.clear()
                         wait_slice = min(1.0, max(0.05, _remaining(deadline)))
                         nav_t = asyncio.create_task(nav_response_event.wait())
@@ -1265,9 +1208,11 @@ class CloakBrowserEngine(CollectionEngine):
                                 connect_ms=connect_ms,
                                 page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                             ) from None
-                        for candidate in reversed(nav_responses):
-                            if candidate is not target_resp:
-                                return None, None, candidate
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return None, None, candidate
+                    if status != 200:
+                        return status, headers, b""
                     raise self._classify_browser_error(
                         error,
                         phase="page",
@@ -1290,16 +1235,57 @@ class CloakBrowserEngine(CollectionEngine):
                     )
                 return status, headers, body
 
-            async def _await_dynamic_settle(body_bytes: bytes) -> object | None:
-                """Wait boundedly for normal load/same-origin client navigation or async DOM."""
-                nav_response_event.clear()
-                # Check if a newer main-frame response already arrived during body reading.
+            seen_response_ids: set[int] = {id(response)}
+
+            def _next_unseen_response():
                 for candidate in reversed(nav_responses):
-                    if candidate is not current_response:
+                    if id(candidate) not in seen_response_ids:
                         return candidate
+                return None
+
+            async def _read_dom_snapshot(status_code: int) -> tuple[bytes | None, bytes | None]:
+                if not hasattr(page, "content") or _remaining(deadline) <= 0.05:
+                    return None, None
+                dom_html = None
+                with suppress(Exception):
+                    dom_html = await asyncio.wait_for(
+                        page.content(),
+                        timeout=min(2.0, max(0.05, _remaining(deadline))),
+                    )
+                if not isinstance(dom_html, str) or not dom_html:
+                    return None, None
+                dom_bytes = dom_html.encode("utf-8", errors="ignore")
+                if status_code == 200:
+                    unwrapped = unwrap_browser_document(dom_html, request.expected_format)
+                    if unwrapped is not None:
+                        if len(unwrapped) > request.max_bytes:
+                            raise SourceFailure(
+                                "response_too_large",
+                                engine=self.id,
+                                http_status=status_code,
+                                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                                connect_ms=connect_ms,
+                                page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                            )
+                        return unwrapped, dom_bytes
+                return None, dom_bytes
+
+            async def _await_dynamic_settle(
+                body_bytes: bytes, *, status_code: int, cf_mitigated: bool
+            ) -> tuple[object | None, bytes | None, bytes | None]:
+                """Let the browser finish normal load, redirects, and DOM within fetch_timeout."""
+                nav_response_event.clear()
+                candidate = _next_unseen_response()
+                if candidate is not None:
+                    return candidate, None, None
 
                 has_redirect_cue = self._has_client_redirect_cue(body_bytes)
                 has_script = b"<script" in body_bytes[:65536].lower()
+                is_transitional = has_redirect_cue or (
+                    (has_script or has_redirect_cue)
+                    and (cf_mitigated or looks_like_challenge_html(body_bytes))
+                )
+                last_dom_bytes: bytes | None = None
 
                 async def _race_wait(coro, budget: float) -> bool:
                     if budget <= 0.05:
@@ -1336,155 +1322,175 @@ class CloakBrowserEngine(CollectionEngine):
                         )
                     return nav_response_event.is_set()
 
-                # Stage 1: Finish normal page `load` lifecycle (scripts & subresources).
-                load_budget = min(_remaining(deadline), DYNAMIC_LOAD_WAIT_SECONDS)
+                # Stage 1: Finish normal page `load` within remaining fetch_timeout budget.
+                load_budget = _remaining(deadline)
                 if load_budget > 0.05 and hasattr(page, "wait_for_load_state"):
-                    nav_hit = await _race_wait(
+                    await _race_wait(
                         page.wait_for_load_state("load", timeout=max(200, int(load_budget * 1000))),
                         load_budget,
                     )
-                    if nav_hit:
-                        for candidate in reversed(nav_responses):
-                            if candidate is not current_response:
-                                return candidate
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                    if dom_bytes is not None:
+                        last_dom_bytes = dom_bytes
+                    if unwrapped is not None:
+                        return None, unwrapped, dom_bytes
 
-                # Stage 2: If page contains client redirect cue (meta refresh / JS location),
-                # observe bounded same-origin navigation.
-                if has_redirect_cue:
-                    redir_budget = min(_remaining(deadline), DYNAMIC_REDIRECT_WAIT_SECONDS)
-                    if redir_budget > 0.05:
-                        nav_hit = await _race_wait(asyncio.sleep(redir_budget), redir_budget)
-                        if nav_hit:
-                            for candidate in reversed(nav_responses):
-                                if candidate is not current_response:
-                                    return candidate
-
-                # Stage 3: For scripted pages, allow brief networkidle settle for async XHR/fetch.
+                # Stage 2: For scripted pages, allow normal networkidle settle for async XHR/fetch.
                 if has_script and hasattr(page, "wait_for_load_state"):
-                    idle_budget = min(_remaining(deadline), DYNAMIC_NETWORKIDLE_WAIT_SECONDS)
+                    idle_budget = _remaining(deadline)
                     if idle_budget > 0.05:
-                        nav_hit = await _race_wait(
+                        await _race_wait(
                             page.wait_for_load_state(
                                 "networkidle", timeout=max(200, int(idle_budget * 1000))
                             ),
                             idle_budget,
                         )
-                        if nav_hit:
-                            for candidate in reversed(nav_responses):
-                                if candidate is not current_response:
-                                    return candidate
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return candidate, None, None
+                        unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                        if dom_bytes is not None:
+                            last_dom_bytes = dom_bytes
+                        if unwrapped is not None:
+                            return None, unwrapped, dom_bytes
 
-                for candidate in reversed(nav_responses):
-                    if candidate is not current_response:
-                        return candidate
-                return None
+                # Stage 3: For transitional pages (client redirect or scripted interstitial),
+                # observe until a new navigation or valid DOM arrives or fetch_timeout ends.
+                while is_transitional:
+                    rem = _remaining(deadline)
+                    if rem <= 0.05:
+                        break
+                    nav_response_event.clear()
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    step = min(LIFECYCLE_POLL_INTERVAL, rem)
+                    await _race_wait(asyncio.sleep(step), step)
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    if status_code == 200:
+                        unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                        if dom_bytes is not None:
+                            last_dom_bytes = dom_bytes
+                        if unwrapped is not None:
+                            return None, unwrapped, dom_bytes
+
+                candidate = _next_unseen_response()
+                if candidate is not None:
+                    return candidate, None, None
+                if last_dom_bytes is None:
+                    unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                    if dom_bytes is not None:
+                        last_dom_bytes = dom_bytes
+                    if unwrapped is not None:
+                        return None, unwrapped, dom_bytes
+                return None, None, last_dom_bytes
 
             current_response = response
             for hop in range(MAX_CLIENT_NAV_HOPS + 1):
                 status, headers, body = await _read_checked_response(current_response)
                 if status is None and headers is None and body is not None:
                     # Superseded by immediate same-origin client navigation; inspect new response.
+                    seen_response_ids.add(id(body))
                     current_response = body
                     continue
                 page_ms = max(0, int((time.monotonic() - page_started) * 1000))
                 total_ms = max(0, int((time.monotonic() - started) * 1000))
                 content_type = headers.get("content-type")
+                retry_after = retry_after_seconds(headers.get("retry-after"), self.clock())
+                cf_mitigated = headers.get("cf-mitigated", "").lower() == "challenge"
 
-                # Explicit challenge HTML on HTTP 200 is NEVER treated as an ordinary dynamic page.
-                if looks_like_challenge_html(body):
-                    raise SourceFailure(
-                        "access_challenge",
-                        engine=self.id,
-                        http_status=status,
-                        duration_ms=total_ms,
-                        connect_ms=connect_ms,
-                        page_ms=page_ms,
-                    )
-
-                extracted = self._try_extract_body(
-                    body,
-                    content_type=content_type,
-                    expected_format=request.expected_format,
-                )
-                if extracted is not None:
-                    return FetchResult(
-                        engine=self.id,
-                        status_code=status,
+                # Judge success first by actual valid extracted data on HTTP 200.
+                if status == 200:
+                    extracted = self._try_extract_body(
+                        body,
                         content_type=content_type,
-                        headers=headers,
-                        body=extracted,
-                        duration_ms=total_ms,
-                        connect_ms=connect_ms,
-                        page_ms=page_ms,
+                        expected_format=request.expected_format,
                     )
+                    if extracted is not None:
+                        return FetchResult(
+                            engine=self.id,
+                            status_code=status,
+                            content_type=content_type,
+                            headers=headers,
+                            body=extracted,
+                            duration_ms=total_ms,
+                            connect_ms=connect_ms,
+                            page_ms=page_ms,
+                        )
 
-                # If this is a non-challenge HTML document on a real browser page, observe normal
-                # load completion, same-origin client redirects, and async rendered content.
+                # Observe normal browser lifecycle for any HTML document (including intermediate
+                # non-200 or interstitial pages) instead of aborting prematurely.
+                dom_bytes: bytes | None = None
+                is_html_doc = looks_like_html(body) or (
+                    bool(content_type) and "html" in content_type.lower()
+                )
                 if (
-                    looks_like_html(body)
+                    is_html_doc
                     and hasattr(page, "wait_for_load_state")
                     and hop < MAX_CLIENT_NAV_HOPS
                 ):
-                    next_resp = await _await_dynamic_settle(body)
-                    if next_resp is not None and next_resp is not current_response:
+                    next_resp, dom_extracted, dom_bytes = await _await_dynamic_settle(
+                        body, status_code=status, cf_mitigated=cf_mitigated
+                    )
+                    if next_resp is not None:
+                        seen_response_ids.add(id(next_resp))
                         current_response = next_resp
                         continue
-                    # Check whether async script rendered a valid bare structured document in DOM.
-                    if hasattr(page, "content") and _remaining(deadline) > 0.1:
-                        dom_html = None
-                        with suppress(Exception):
-                            dom_html = await asyncio.wait_for(
-                                page.content(),
-                                timeout=min(1.5, max(0.1, _remaining(deadline))),
-                            )
-                        if isinstance(dom_html, str) and dom_html:
-                            dom_bytes = dom_html.encode("utf-8", errors="ignore")
-                            if looks_like_challenge_html(dom_bytes):
-                                raise SourceFailure(
-                                    "access_challenge",
-                                    engine=self.id,
-                                    http_status=status,
-                                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                                    connect_ms=connect_ms,
-                                    page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
-                                )
-                            unwrapped = unwrap_browser_document(dom_html, request.expected_format)
-                            if unwrapped is not None:
-                                if len(unwrapped) > request.max_bytes:
-                                    raise SourceFailure(
-                                        "response_too_large",
-                                        engine=self.id,
-                                        http_status=status,
-                                        duration_ms=max(
-                                            0, int((time.monotonic() - started) * 1000)
-                                        ),
-                                        connect_ms=connect_ms,
-                                        page_ms=max(
-                                            0, int((time.monotonic() - page_started) * 1000)
-                                        ),
-                                    )
-                                page_ms = max(0, int((time.monotonic() - page_started) * 1000))
-                                total_ms = max(0, int((time.monotonic() - started) * 1000))
-                                return FetchResult(
-                                    engine=self.id,
-                                    status_code=status,
-                                    content_type=content_type,
-                                    headers=headers,
-                                    body=unwrapped,
-                                    duration_ms=total_ms,
-                                    connect_ms=connect_ms,
-                                    page_ms=page_ms,
-                                )
+                    if dom_extracted is not None:
+                        page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                        total_ms = max(0, int((time.monotonic() - started) * 1000))
+                        return FetchResult(
+                            engine=self.id,
+                            status_code=status,
+                            content_type=content_type,
+                            headers=headers,
+                            body=dom_extracted,
+                            duration_ms=total_ms,
+                            connect_ms=connect_ms,
+                            page_ms=page_ms,
+                        )
 
-                # Validate final body to raise the exact structured format error.
+                # Final error classification after normal lifecycle completed without valid data.
+                final_page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                final_total_ms = max(0, int((time.monotonic() - started) * 1000))
+                if (
+                    cf_mitigated
+                    or looks_like_challenge_html(body)
+                    or (dom_bytes is not None and looks_like_challenge_html(dom_bytes))
+                ):
+                    raise SourceFailure(
+                        "access_challenge",
+                        retry_after=retry_after,
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=final_total_ms,
+                        connect_ms=connect_ms,
+                        page_ms=final_page_ms,
+                    )
+                if status != 200:
+                    raise SourceFailure(
+                        f"http_{status}",
+                        retry_after=retry_after,
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=final_total_ms,
+                        connect_ms=connect_ms,
+                        page_ms=final_page_ms,
+                    )
+
                 body = self._validate_body(
                     body,
                     content_type=content_type,
                     expected_format=request.expected_format,
                     status=status,
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                    duration_ms=final_total_ms,
                     connect_ms=connect_ms,
-                    page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    page_ms=final_page_ms,
                 )
                 return FetchResult(
                     engine=self.id,
@@ -1492,9 +1498,9 @@ class CloakBrowserEngine(CollectionEngine):
                     content_type=content_type,
                     headers=headers,
                     body=body,
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                    duration_ms=final_total_ms,
                     connect_ms=connect_ms,
-                    page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                    page_ms=final_page_ms,
                 )
             raise SourceFailure(
                 "http_302",
@@ -1523,8 +1529,6 @@ class CloakBrowserEngine(CollectionEngine):
         expected_format: str,
     ) -> bytes | None:
         cleaned = strip_utf8_bom(body)
-        if looks_like_challenge_html(cleaned):
-            return None
         if expected_format == "rss":
             if is_rss_content_type(content_type) and not looks_like_html(cleaned):
                 return cleaned

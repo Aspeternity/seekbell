@@ -39,7 +39,7 @@ from seekbell.db.models import (
     WebsiteInstallation,
 )
 from seekbell.db.transactions import write_session
-from seekbell.services.request_budget import clear_engine_backoff, request_state_detail
+from seekbell.services.request_budget import clear_local_backoff, request_state_detail
 from seekbell.services.runtime_state import (
     get_hotlist_runtime_state,
     reset_hotlist_cycle,
@@ -358,8 +358,8 @@ def remove_preview(
                     "seen_posts",
                 )
             ),
-            "site_cooldown_preserved": bool(wait["site_limit_until"] > at),
-            "site_cooldown_until": wait["site_limit_until"] or None,
+            "site_cooldown_preserved": bool(wait["retry_after_until"] > at),
+            "site_cooldown_until": wait["retry_after_until"] or None,
             "confirmation": _confirmation_token(
                 website_id, int(state.state_generation or 1), hl_gen, linked, counts
             ),
@@ -513,7 +513,7 @@ def remove_website_data(
         )
 
         # 5. Reset SourceState & HotlistRuntimeState to clean fresh-baseline state with bumped
-        #    generations; preserve WebsiteRequestState origin limits (clear only engine backoff).
+        #    generations; clear local scheduling backoff while keeping only explicit Retry-After.
         state.initialized = False
         state.needs_baseline = True
         state.last_attempt_at = None
@@ -538,7 +538,9 @@ def remove_website_data(
             eng.rss_engine_id = ENGINE_HTTPX
             eng.hotlist_engine_id = ENGINE_HTTPX
 
-        clear_engine_backoff(session, website_id, now=at)
+        clear_local_backoff(
+            session, website_id, now=at, clear_engine_backoff=True, clear_pacing=True
+        )
         session.delete(installation)
         session.flush()
         return {

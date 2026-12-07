@@ -477,14 +477,16 @@ def test_p0_04_manual_reset_source_and_hotlist_independently_and_preserve_site_c
         assert data["site_cooldown_reason"] == "server_retry_after"
 
         with Session(app.state.engine) as session:
-            # LINUX DO RSS reset, engine backoff cleared, 429 & Retry-After preserved!
+            # LINUX DO RSS reset clears ALL local backoff (engine/rate_limit/site_cooldown),
+            # while independently preserving ONLY explicit server Retry-After!
             ld = session.get(SourceState, "linuxdo-rss")
             assert ld.failures == 0 and ld.last_error_code is None and ld.state_generation == 2
             assert ld.needs_baseline is False
             req = session.get(WebsiteRequestState, "linuxdo")
             assert req.engine_backoff_until == 0
+            assert req.rate_limit_until == 0
+            assert req.site_cooldown_until == 0
             assert req.retry_after_until == pytest.approx(now + 180, abs=1.0)
-            assert req.rate_limit_until == pytest.approx(now + 180, abs=1.0)
             # LINUX DO hotlist untouched!
             assert session.get(HotlistRuntimeState, "linuxdo").state_generation == 1
             # NodeSeek untouched!
@@ -1110,7 +1112,114 @@ def test_rc2_0025_backup_and_restore_preserves_state_cycles_closed_faults_and_bu
             )
             assert closed is not None and closed.code == "manual_reset"
             req = session.get(WebsiteRequestState, "linuxdo")
-            assert req.rate_limit_until == pytest.approx(now + 300, abs=1.0)
+            assert req.rate_limit_until == 0
             assert req.retry_after_until == pytest.approx(now + 180, abs=1.0)
     finally:
         restored_engine.dispose()
+
+
+def test_owner_decisions_engine_switch_reset_option_b_and_uniform_2s_probes(tmp_path):
+    """Verify owner-confirmed rules:
+    1. Engine switch, manual reset, and Option B deletion clear ALL local faults & local scheduling
+       backoff while preserving ONLY explicit server Retry-After (for both LINUX DO & NodeSeek).
+    2. Manual RSS & hotlist tests uniformly use independent 2s local cooldown per website, are not
+       blocked by local 429/site_cooldown/engine_backoff, and strictly honor explicit Retry-After.
+    """
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings, runtime_factory=PassiveRuntime)
+    now = [time.time()]
+    with TestClient(app) as client:
+        authenticate(client)
+        _install_site(client, "linuxdo", enabled=True, interval=10)
+        _install_site(client, "nodeseek", enabled=True, interval=10)
+        _enable_cloak(client)
+
+        # 1. Switching RSS engine clears site_cooldown, rate_limit, engine_backoff, next_manual_at,
+        #    while preserving explicit server Retry-After (if any).
+        with write_session(app.state.engine) as session:
+            req = session.get(WebsiteRequestState, "linuxdo")
+            req.site_cooldown_until = now[0] + 600
+            req.site_cooldown_code = "access_challenge"
+            req.site_cooldown_failures = 3
+            req.rate_limit_until = now[0] + 240
+            req.rate_limit_failures = 2
+            req.engine_backoff_until = now[0] + 180
+            req.engine_backoff_code = "timeout"
+            req.engine_backoff_failures = 2
+            req.next_manual_at = now[0] + 60
+            req.next_request_at = now[0] + 2
+            req.retry_after_until = 0
+        assert (
+            client.put(
+                "/api/manage/websites/linuxdo",
+                json={"enabled": True, "interval": 10, "engine_id": ENGINE_CLOAKBROWSER},
+            ).status_code
+            == 200
+        )
+        with Session(app.state.engine) as session:
+            req = session.get(WebsiteRequestState, "linuxdo")
+            assert req.site_cooldown_until == 0
+            assert req.rate_limit_until == 0
+            assert req.engine_backoff_until == 0
+            assert req.next_manual_at == 0
+            assert req.next_request_at == 0
+            assert req.blocked_until == 0
+
+        # 2. Option B full deletion clears ALL local scheduling state; remove_preview reports
+        #    site_cooldown_preserved=False when only local backoff exists, and True ONLY when
+        #    explicit server Retry-After is active.
+        with write_session(app.state.engine) as session:
+            req = session.get(WebsiteRequestState, "linuxdo")
+            req.site_cooldown_until = time.time() + 500
+            req.rate_limit_until = time.time() + 300
+            req.engine_backoff_until = time.time() + 200
+            req.retry_after_until = 0
+        preview_local = client.get("/api/manage/websites/linuxdo/remove-preview").json()
+        assert preview_local["site_cooldown_preserved"] is False
+        assert preview_local["site_cooldown_until"] is None
+
+        # Add explicit server Retry-After -> preview warns & Option B keeps ONLY Retry-After.
+        explicit_ra = time.time() + 420
+        with write_session(app.state.engine) as session:
+            req = session.get(WebsiteRequestState, "linuxdo")
+            req.retry_after_until = explicit_ra
+        preview_ra = client.get("/api/manage/websites/linuxdo/remove-preview").json()
+        assert preview_ra["site_cooldown_preserved"] is True
+        assert preview_ra["site_cooldown_until"] == pytest.approx(explicit_ra, abs=1.0)
+
+        purge = client.request(
+            "DELETE",
+            "/api/manage/websites/linuxdo",
+            json={"delete_data": True, "confirmation": preview_ra["confirmation"]},
+        )
+        assert purge.status_code == 200, purge.text
+        with Session(app.state.engine) as session:
+            req = session.get(WebsiteRequestState, "linuxdo")
+            assert req.site_cooldown_until == 0
+            assert req.rate_limit_until == 0
+            assert req.engine_backoff_until == 0
+            assert req.next_manual_at == 0
+            assert req.next_request_at == 0
+            assert req.retry_after_until == pytest.approx(explicit_ra, abs=1.0)
+
+        # 3. NodeSeek explicit Retry-After is tracked independently and survives reset,
+        #    while local failures (without Retry-After) do NOT block manual connection tests!
+        ing = Ingestion(app.state.engine)
+        ing.record_failure("nodeseek-rss", "http_503", at=now[0])
+        assert (
+            client.post("/api/manage/operations/sources/nodeseek/reset").json()[
+                "site_cooldown_until"
+            ]
+            is None
+        )
+        ing.record_failure("nodeseek-rss", "http_429", at=now[0], retry_after=90)
+        with Session(app.state.engine) as session:
+            ns_req = session.get(WebsiteRequestState, "nodeseek")
+            assert ns_req is not None
+            assert ns_req.retry_after_until == pytest.approx(now[0] + 90, abs=1.0)
+        reset_ns = client.post("/api/manage/operations/sources/nodeseek/reset")
+        assert reset_ns.status_code == 200
+        with Session(app.state.engine) as session:
+            assert session.get(SourceState, "nodeseek-rss").failures == 0
+            ns_req = session.get(WebsiteRequestState, "nodeseek")
+            assert ns_req.retry_after_until == pytest.approx(now[0] + 90, abs=1.0)

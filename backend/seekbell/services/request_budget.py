@@ -1,9 +1,9 @@
-"""Persistent per-site automatic backoff and bounded manual connection checks.
+"""Persistent per-site automatic backoff, manual cooldown, and explicit server Retry-After.
 
-Separates normal request pacing, manual test cooldown, engine-local fault backoff,
-site-level access cooldown, HTTP 429 rate-limit backoff, and explicit server Retry-After
-so engine switches and manual resets clear only local engine backoff without bypassing
-valid origin-level access restrictions.
+Separates local fault/scheduling backoff (engine backoff, site access cooldown, local 429
+backoff, request pacing, and uniform 2s manual cooldown) from explicit server Retry-After.
+Engine switches, manual resets, and full website removal clear local faults and scheduling
+backoff while independently preserving only explicit server Retry-After until it expires.
 """
 
 import asyncio
@@ -20,7 +20,7 @@ from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 
 REQUEST_GAP = 2
-MANUAL_RETRY_GAP = 60
+MANUAL_RETRY_GAP = 2
 MAX_RETRY_AFTER = 86400
 
 SITE_ACCESS_FAILURES = (
@@ -114,6 +114,47 @@ def _eval_current(check_current, session: Session) -> bool:
     return bool(check_current())
 
 
+def _get_or_create_request_state(session: Session, website_id: str) -> WebsiteRequestState:
+    row = session.get(WebsiteRequestState, website_id)
+    if row is None:
+        row = WebsiteRequestState(website_id=website_id)
+        session.add(row)
+        session.flush()
+    return row
+
+
+def record_retry_after(
+    session: Session,
+    website_id: str,
+    retry_after: float | None,
+    *,
+    at: float,
+    code: str | None = None,
+) -> float:
+    """Persist an explicit server-returned Retry-After deadline independently per website."""
+    if not retry_after or retry_after <= 0:
+        return 0.0
+    row = _get_or_create_request_state(session, website_id)
+    deadline = at + min(MAX_RETRY_AFTER, float(retry_after))
+    if deadline > row.retry_after_until:
+        row.retry_after_until = deadline
+        if code:
+            row.error_code = code
+    elif code and not row.error_code:
+        row.error_code = code
+    _sync_summary(row, at)
+    return row.retry_after_until
+
+
+def clear_resolved_retry_after(session: Session, website_id: str, *, at: float) -> None:
+    """Clear persisted Retry-After once an automatic request succeeds."""
+    row = session.get(WebsiteRequestState, website_id)
+    if row is None:
+        return
+    row.retry_after_until = 0
+    _sync_summary(row, at)
+
+
 def request_state_detail(
     session: Session, website_id: str, now: float, *, manual: bool = False, auxiliary: bool = False
 ):
@@ -132,7 +173,11 @@ def request_state_detail(
         "next_manual_at": 0.0,
         "next_request_at": 0.0,
     }
-    row = session.get(WebsiteRequestState, website_id) if website_id == "linuxdo" else None
+    # Auxiliary (hotlist) shares origin-level request state only when hotlist and RSS hit the
+    # same origin (LINUX DO). NodeSeek hotlists read an independent third-party JSON endpoint.
+    if auxiliary and website_id != "linuxdo":
+        return empty
+    row = session.get(WebsiteRequestState, website_id)
     if row is None:
         return empty
 
@@ -141,51 +186,30 @@ def request_state_detail(
     effective_rate_limit = max(row.rate_limit_until, legacy_rate_limit)
     effective_site_cooldown = max(row.site_cooldown_until, legacy_site_cooldown)
 
-    site_limit_until = max(row.retry_after_until, effective_rate_limit, effective_site_cooldown)
-    if site_limit_until <= now:
+    # Only explicit server-returned Retry-After survives engine switches, manual resets,
+    # and full website deletion; local cooldowns/backoffs are cleared on those operations.
+    if row.retry_after_until > now:
+        site_limit_until = row.retry_after_until
+        site_limit_reason = "server_retry_after"
+        site_limit_code = row.error_code or "server_retry_after"
+    else:
         site_limit_until = 0.0
         site_limit_reason = None
         site_limit_code = None
-    elif row.retry_after_until == site_limit_until and row.retry_after_until > now:
-        site_limit_reason = "server_retry_after"
-        site_limit_code = (
-            "http_429"
-            if effective_rate_limit == site_limit_until
-            else row.site_cooldown_code
-            if effective_site_cooldown == site_limit_until and row.site_cooldown_code
-            else row.error_code
-            if row.error_code in (*RATE_LIMIT_FAILURES, *SITE_ACCESS_FAILURES)
-            else "server_retry_after"
-        )
-    elif effective_rate_limit == site_limit_until and effective_rate_limit > now:
-        site_limit_reason = "rate_limit"
-        site_limit_code = "http_429"
-    else:
-        site_limit_reason = "site_cooldown"
-        site_limit_code = (
-            row.site_cooldown_code
-            or (row.error_code if row.error_code in SITE_ACCESS_FAILURES else None)
-            or "access_challenge"
-        )
 
     if manual:
-        # Manual connection checks use their own 60s quota so admins can verify recovery
-        # or newly switched engines during automatic site_cooldown/engine_backoff, while
-        # strictly honoring explicit Retry-After, HTTP 429 rate limits, and 2s pacing.
+        # Manual connection tests obey only explicit server Retry-After and uniform 2s
+        # local cooldown / same-origin request spacing, never automatic fault backoff.
         until = max(
             row.next_request_at,
             row.next_manual_at,
             row.retry_after_until,
-            effective_rate_limit,
         )
         if until <= now:
             code, reason = None, None
         elif row.retry_after_until == until and row.retry_after_until > now:
             reason = "server_retry_after"
             code = "server_retry_after"
-        elif effective_rate_limit == until and effective_rate_limit > now:
-            reason = "rate_limit"
-            code = "http_429"
         elif row.next_manual_at == until and row.next_manual_at > now:
             reason = "manual_cooldown"
             code = "manual_cooldown"
@@ -300,16 +324,47 @@ def request_state(session, website_id, now, *, manual=False, auxiliary=False):
     return detail["until"], detail["code"]
 
 
-def clear_engine_backoff(session: Session, website_id: str, *, now: float) -> dict:
-    """Clear only engine-local failure backoff; preserve Retry-After, 429, and site cooldown."""
-    row = session.get(WebsiteRequestState, website_id) if website_id == "linuxdo" else None
+def clear_local_backoff(
+    session: Session,
+    website_id: str,
+    *,
+    now: float,
+    clear_engine_backoff: bool = True,
+    clear_pacing: bool = True,
+) -> dict:
+    """Clear local fault/scheduling backoff while preserving only explicit server Retry-After."""
+    row = session.get(WebsiteRequestState, website_id)
     if row is not None:
-        row.engine_backoff_until = 0
-        row.engine_backoff_engine_id = None
-        row.engine_backoff_code = None
-        row.engine_backoff_failures = 0
+        row.site_cooldown_until = 0
+        row.site_cooldown_code = None
+        row.site_cooldown_engine_id = None
+        row.site_cooldown_failures = 0
+        row.rate_limit_until = 0
+        row.rate_limit_failures = 0
+        if clear_engine_backoff:
+            row.engine_backoff_until = 0
+            row.engine_backoff_engine_id = None
+            row.engine_backoff_code = None
+            row.engine_backoff_failures = 0
+        if clear_pacing:
+            row.next_manual_at = 0
+            row.next_request_at = 0
+        if row.retry_after_until <= now:
+            row.retry_after_until = 0
+            if not (not clear_engine_backoff and row.engine_backoff_until > now):
+                row.error_code = None
+        else:
+            if not row.error_code or row.error_code in ENGINE_LOCAL_FAILURES:
+                row.error_code = "server_retry_after"
         _sync_summary(row, now)
-    return request_state_detail(session, website_id, now)
+    return request_state_detail(session, website_id, now, auxiliary=not clear_engine_backoff)
+
+
+def clear_engine_backoff(session: Session, website_id: str, *, now: float) -> dict:
+    """Clear local RSS fault and scheduling backoff while preserving explicit Retry-After."""
+    return clear_local_backoff(
+        session, website_id, now=now, clear_engine_backoff=True, clear_pacing=True
+    )
 
 
 class WebsiteRequestBudget:
@@ -331,38 +386,31 @@ class WebsiteRequestBudget:
 
     def failed(self, error, now, *, engine_id=None, origin_only=False, check_current=None):
         with write_session(self.engine) as session:
-            effective_origin_only = origin_only
-            if (
-                not effective_origin_only
-                and check_current is not None
-                and not _eval_current(check_current, session)
-            ):
-                effective_origin_only = True
+            stale_cycle = check_current is not None and not _eval_current(check_current, session)
             row = session.get(WebsiteRequestState, "linuxdo")
             actual_engine = engine_id or getattr(error, "engine", None)
             if error.retry_after:
-                row.retry_after_until = max(
-                    row.retry_after_until, now + min(MAX_RETRY_AFTER, error.retry_after)
-                )
+                deadline = now + min(MAX_RETRY_AFTER, error.retry_after)
+                if deadline > row.retry_after_until:
+                    row.retry_after_until = deadline
+                    row.error_code = error.code
+            if stale_cycle or origin_only:
+                # Obsolete-generation or auxiliary non-origin requests honor only explicit
+                # server Retry-After and never pollute local backoff of the active cycle.
+                _sync_summary(row, now)
+                return
             if error.code in RATE_LIMIT_FAILURES:
                 row.rate_limit_failures = min(6, row.rate_limit_failures + 1)
                 row.rate_limit_until = max(
                     row.rate_limit_until,
                     now + retry_delay(error.code, row.rate_limit_failures),
-                    row.retry_after_until,
                 )
                 row.error_code = error.code
-            elif effective_origin_only:
-                # Obsolete-generation requests still honor explicit Retry-After / 429,
-                # but never pollute the new cycle with old engine or old access backoff.
-                _sync_summary(row, now)
-                return
             elif error.code in SITE_ACCESS_FAILURES:
                 row.site_cooldown_failures = min(6, row.site_cooldown_failures + 1)
                 row.site_cooldown_until = max(
                     row.site_cooldown_until,
                     now + retry_delay(error.code, row.site_cooldown_failures),
-                    row.retry_after_until,
                 )
                 row.site_cooldown_code = error.code
                 row.site_cooldown_engine_id = actual_engine

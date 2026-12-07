@@ -162,9 +162,8 @@ HOTLIST_SOURCES = {
         refresh_intervals={"hot": 900, "daily": 1800, "weekly": 3600},
         default_period="hot",
         format="rss",
-        staggered=("weekly",),
-        # A staggered list waits a minute for its first read; a week-old weekly list
-        # still shows at once after a long absence and refreshes quietly behind it.
+        staggered=(),
+        # Keep the 7-day retention window for weekly snapshots after a long absence.
         retention={"weekly": 7 * 86400},
     ),
 }

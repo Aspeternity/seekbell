@@ -470,15 +470,26 @@ def test_h04_browser_network_security_hosts_subresources_popups_and_redirects():
         assert not engine._route_allowed(target, bad, is_nav=False, res_type="script"), bad
         assert not engine._route_allowed(target, bad, is_nav=True, res_type="document"), bad
 
-    # Arbitrary unrelated third-party subresources and active push protocols blocked
+    # Non-HTTP(S) schemes and credentialed URLs remain blocked, while public HTTPS subresources
+    # (CDNs, images, fonts, scripts) are allowed under normal browser lifecycle.
     assert not engine._route_allowed(
-        target, "https://evil.example.com/x.js", is_nav=False, res_type="script"
+        target, "wss://rss.nodeseek.com/ws", is_nav=False, res_type="websocket"
     )
     assert not engine._route_allowed(
-        target, "https://rss.nodeseek.com/ws", is_nav=False, res_type="websocket"
+        target, "https://user:pass@cdn.example.test/x.js", is_nav=False, res_type="script"
     )
     assert not engine._route_allowed(
-        target, "https://rss.nodeseek.com/sse", is_nav=False, res_type="eventsource"
+        target,
+        "https://evil.example.com/landing",
+        is_nav=True,
+        res_type="document",
+        is_main_frame=True,
+    )
+    assert engine._route_allowed(
+        target, "https://cdn.example.com/x.js", is_nav=False, res_type="script"
+    )
+    assert engine._route_allowed(
+        target, "https://cdn.example.com/logo.png", is_nav=False, res_type="image"
     )
 
     # Same-site and Cloudflare challenge scripts allowed

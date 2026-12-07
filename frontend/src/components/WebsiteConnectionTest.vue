@@ -90,9 +90,7 @@ function test() {
     [
       engineNote,
       draftNote,
-      props.websiteId === 'linuxdo'
-        ? '将请求一次官方 RSS，每 60 秒最多测试一次；可提前验证连接，仍遵守站点要求的等待时间（含 429 限流与 Retry-After）；不会启用网站，也不会改变历史、去重或基线。'
-        : '将请求一次官方 RSS（2 秒防连点间隔），不会启用网站，也不会改变后台采集周期、历史、去重或基线。',
+      '将请求一次官方 RSS（每 2 秒最多测试一次，仍遵守服务端明确返回的 Retry-After）；不会启用网站，也不会改变后台采集周期、历史、去重或基线。',
     ]
       .filter(Boolean)
       .join(''),
@@ -117,11 +115,8 @@ onBeforeUnmount(() => {
     </div>
     <p class="field-help">
       本次测试使用已保存的新帖引擎：<strong>{{ engineLabel(savedEngine) }}</strong
-      >。
-      <template v-if="websiteId === 'linuxdo'">
-        每 60 秒最多测试一次，遵守站点等待时间（含 429 限流与 Retry-After），不影响历史与基线。
-      </template>
-      <template v-else> 与后台正式采集复用同一套抓取和解析逻辑，不影响历史、基线和去重。 </template>
+      >。与后台正式采集复用同一套抓取和解析逻辑（每 2 秒最多测试一次，遵守服务端
+      Retry-After），不影响历史、基线和去重。
     </p>
     <div v-if="hasUnsavedEngine" class="info-note connection-draft-warn" role="status">
       <Icon name="alert" :size="16" />

@@ -233,8 +233,43 @@ class FlareSolverrEngine(CollectionEngine):
             solution.get("headers") if isinstance(solution.get("headers"), Mapping) else {}
         )
         retry_after = retry_after_seconds(sol_headers.get("retry-after"), self.clock())
+        cf_mitigated = sol_headers.get("cf-mitigated", "").lower() == "challenge"
 
-        if sol_headers.get("cf-mitigated", "").lower() == "challenge":
+        final_url = solution.get("url")
+        if isinstance(final_url, str) and final_url and not _same_origin(request.url, final_url):
+            raise SourceFailure(
+                "http_302",
+                engine=self.id,
+                http_status=sol_status,
+                duration_ms=total_ms,
+                page_ms=page_ms,
+            )
+
+        raw_text = solution.get("response")
+        # Judge success first by valid extracted data on HTTP 200, rather than aborting
+        # on leftover headers or post text keywords.
+        if sol_status == 200 and isinstance(raw_text, str):
+            body = unwrap_browser_document(raw_text, request.expected_format)
+            if body is not None:
+                if len(body) > request.max_bytes:
+                    raise SourceFailure(
+                        "response_too_large",
+                        engine=self.id,
+                        http_status=sol_status,
+                        duration_ms=total_ms,
+                        page_ms=page_ms,
+                    )
+                return FetchResult(
+                    engine=self.id,
+                    status_code=sol_status,
+                    content_type=sol_headers.get("content-type"),
+                    headers=sol_headers,
+                    body=body,
+                    duration_ms=total_ms,
+                    page_ms=page_ms,
+                )
+
+        if cf_mitigated:
             raise SourceFailure(
                 "access_challenge",
                 retry_after=retry_after,
@@ -244,11 +279,10 @@ class FlareSolverrEngine(CollectionEngine):
                 page_ms=page_ms,
             )
         if sol_status != 200:
-            raw_err = solution.get("response")
             if (
                 sol_status in (403, 503)
-                and isinstance(raw_err, str)
-                and looks_like_challenge_html(raw_err.encode("utf-8", errors="ignore"))
+                and isinstance(raw_text, str)
+                and looks_like_challenge_html(raw_text.encode("utf-8", errors="ignore"))
             ):
                 raise SourceFailure(
                     "access_challenge",
@@ -267,17 +301,6 @@ class FlareSolverrEngine(CollectionEngine):
                 page_ms=page_ms,
             )
 
-        final_url = solution.get("url")
-        if isinstance(final_url, str) and final_url and not _same_origin(request.url, final_url):
-            raise SourceFailure(
-                "http_302",
-                engine=self.id,
-                http_status=sol_status,
-                duration_ms=total_ms,
-                page_ms=page_ms,
-            )
-
-        raw_text = solution.get("response")
         if not isinstance(raw_text, str):
             raise SourceFailure(
                 "engine_response_error",
@@ -287,38 +310,19 @@ class FlareSolverrEngine(CollectionEngine):
                 page_ms=page_ms,
             )
 
-        body = unwrap_browser_document(raw_text, request.expected_format)
-        if body is None:
-            encoded = raw_text.encode("utf-8", errors="ignore")
-            code = (
-                "access_challenge"
-                if looks_like_challenge_html(encoded)
-                else "unexpected_content_type"
-                if request.expected_format == "rss" or encoded.lstrip().startswith(b"<")
-                else "invalid_json"
-            )
-            raise SourceFailure(
-                code,
-                engine=self.id,
-                http_status=sol_status,
-                duration_ms=total_ms,
-                page_ms=page_ms,
-            )
-        if len(body) > request.max_bytes:
-            raise SourceFailure(
-                "response_too_large",
-                engine=self.id,
-                http_status=sol_status,
-                duration_ms=total_ms,
-                page_ms=page_ms,
-            )
-
-        return FetchResult(
+        encoded = raw_text.encode("utf-8", errors="ignore")
+        code = (
+            "access_challenge"
+            if looks_like_challenge_html(encoded)
+            else "unexpected_content_type"
+            if request.expected_format == "rss" or encoded.lstrip().startswith(b"<")
+            else "invalid_json"
+        )
+        raise SourceFailure(
+            code,
+            retry_after=retry_after,
             engine=self.id,
-            status_code=sol_status,
-            content_type=sol_headers.get("content-type"),
-            headers=sol_headers,
-            body=body,
+            http_status=sol_status,
             duration_ms=total_ms,
             page_ms=page_ms,
         )

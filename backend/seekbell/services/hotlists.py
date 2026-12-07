@@ -65,9 +65,7 @@ WARM_TICK = 60
 # A recent list stays quiet through a failed refresh; only a list this many intervals
 # old says so, which keeps a passing challenge out of a normal view.
 QUIET_INTERVALS = 2
-# Linux DO challenged the fourth or fifth request within about a minute, while collection
-# alone (once a minute) passed for hours. Time-sensitive lists keep the plain 2-second gap;
-# a staggered list goes only when the site's other lists are this far from any request.
+# Optional spacing window for any HotlistSource that explicitly opts into staggered periods.
 STAGGER = 60
 
 

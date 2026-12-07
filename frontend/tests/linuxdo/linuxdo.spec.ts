@@ -107,7 +107,7 @@ test('catalog installs Linux DO paused with its own interval and capabilities', 
   await page.getByRole('button', { name: '配置 LINUX DO', exact: true }).click()
   const config = page.getByRole('dialog', { name: 'LINUX DO 网站配置', exact: true })
   await expect(config.locator('#source-interval')).toHaveValue('60')
-  await expect(config.locator('#source-interval')).toHaveAttribute('min', '60')
+  await expect(config.locator('#source-interval')).toHaveAttribute('min', '10')
   await expect(
     config.getByRole('switch', { name: 'LINUX DO 采集启用状态', exact: true }),
   ).toHaveAttribute('aria-checked', 'false')
@@ -170,7 +170,7 @@ test('real multi-site hotlist capabilities selections times and original links p
   )
   await expect(hotlist.locator('.hotlist-row').first()).toHaveAttribute('target', '_blank')
   await expect(hotlist.getByText(/条评论/)).toHaveCount(0)
-  // Weekly is staggered a minute after hot and daily, so the saved choice uses daily.
+  // Verify switching to daily and reloading preserves the saved period choice.
   await periods.getByRole('button', { name: '每日', exact: true }).click()
   await expect(hotlist.locator('.hotlist-row').first()).toContainText('LinuxDOdaily')
   await hotlist.getByRole('button', { name: 'NodeSeek', exact: true }).click()
@@ -256,7 +256,9 @@ test('Linux DO connection checks explain limited early retry and retain server c
   await page.goto('/#/websites')
   await page.getByRole('button', { name: '配置 LINUX DO', exact: true }).click()
   const config = page.getByRole('dialog', { name: 'LINUX DO 网站配置', exact: true })
-  await expect(config.getByText(/每 60 秒最多测试一次/)).toBeVisible()
+  await expect(
+    config.locator('.website-connection-test').getByText(/每 2 秒最多测试一次/),
+  ).toBeVisible()
   let attempts = 0
   await page.route('**/api/manage/websites/linuxdo/connection-test', async (route) => {
     if (route.request().method() !== 'POST') return route.continue()
@@ -264,15 +266,15 @@ test('Linux DO connection checks explain limited early retry and retain server c
     if (attempts > 1)
       return route.fulfill({
         status: 429,
-        headers: { 'Retry-After': '60' },
-        json: { detail: '连接测试每 60 秒最多一次；约 60 秒后可再次测试。' },
+        headers: { 'Retry-After': '2' },
+        json: { detail: '连接测试操作过于频繁（每 2 秒最多一次）；约 2 秒后可再次测试。' },
       })
     const now = Date.now() / 1000
     return route.fulfill({
       json: {
         started_at: now,
         finished_at: now,
-        next_attempt_at: now + 60,
+        next_attempt_at: now + 2,
         status: 'success',
         code: null,
         item_count: 1,
@@ -280,13 +282,15 @@ test('Linux DO connection checks explain limited early retry and retain server c
     })
   })
   await config.getByRole('button', { name: '测试连接', exact: true }).click()
-  await expect(page.getByText(/可提前验证连接，仍遵守站点要求的等待时间/)).toBeVisible()
+  await expect(
+    page.getByText(/每 2 秒最多测试一次，仍遵守服务端明确返回的 Retry-After/),
+  ).toBeVisible()
   await page.getByRole('button', { name: '确认测试连接', exact: true }).click()
   await expect(config.getByText('RSS 连接与解析成功', { exact: true })).toBeVisible()
   await expect(config.getByText(/下次可测试时间：/)).toBeVisible()
   await config.getByRole('button', { name: '测试连接', exact: true }).click()
   await page.getByRole('button', { name: '确认测试连接', exact: true }).click()
-  await expect(config.getByRole('alert')).toContainText('连接测试每 60 秒最多一次')
+  await expect(config.getByRole('alert')).toContainText('每 2 秒最多一次')
   await expect(config.locator('.match-result.yes')).toHaveCount(0)
   expect(attempts).toBe(2)
 })
@@ -519,7 +523,7 @@ test('new checks replace old success and HTTP errors cannot leave a green result
         json: {
           started_at: now,
           finished_at: now,
-          next_attempt_at: now + 60,
+          next_attempt_at: now + 2,
           status: 'success',
           code: null,
           item_count: 1,
@@ -528,8 +532,8 @@ test('new checks replace old success and HTTP errors cannot leave a green result
     await response
     return route.fulfill({
       status: 429,
-      headers: { 'Retry-After': '60' },
-      json: { detail: '连接测试每 60 秒最多一次；约 60 秒后可再次测试。' },
+      headers: { 'Retry-After': '2' },
+      json: { detail: '连接测试操作过于频繁（每 2 秒最多一次）；约 2 秒后可再次测试。' },
     })
   })
   await page.goto('/#/websites')
@@ -551,7 +555,7 @@ test('new checks replace old success and HTTP errors cannot leave a green result
   } finally {
     release()
   }
-  await expect(panel.getByRole('alert')).toContainText('连接测试每 60 秒最多一次')
+  await expect(panel.getByRole('alert')).toContainText('每 2 秒最多一次')
   await expect(panel.locator('.match-result.yes')).toHaveCount(0)
   await expect(panel.locator('.connection-history')).not.toHaveAttribute('open', '')
   await page.clock.fastForward(61_000)

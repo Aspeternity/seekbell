@@ -139,7 +139,8 @@ onBeforeUnmount(() => {
           <div>
             <strong>移除网站并删除相关业务数据</strong>
             <p>
-              永久删除属于该网站的帖子、命中、投递记录、运行历史、连接测试、故障历史、热榜缓存与去重账本。不影响其他网站、共享通知目标与站点访问冷却；重新添加后将重新建立采集基线。
+              永久删除属于该网站的帖子、命中、投递记录、运行历史、连接测试、故障历史、热榜缓存与去重账本，并清理该站点的本地运行状态与调度退避记录。不影响其他网站与共享通知目标（仅服务端明确返回的
+              Retry-After 会独立保留至到期）；重新添加后将重新建立采集基线。
             </p>
           </div>
         </label>
@@ -158,7 +159,7 @@ onBeforeUnmount(() => {
           {{ preview.active_leased_deliveries }} 条通知或告警正在发送中，请等待几秒后重试完整删除。
         </p>
         <p v-if="preview.site_cooldown_preserved && preview.site_cooldown_until" class="small-note">
-          站点访问冷却将保留至
+          服务端明确返回的 Retry-After 将保留至
           {{
             formatTime(new Date(preview.site_cooldown_until * 1000).toISOString())
           }}，不会因移除重置。
