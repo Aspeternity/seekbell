@@ -12,7 +12,6 @@ from seekbell.db.models import (
     Post,
     SeenPost,
     Source,
-    SourceState,
     Website,
 )
 from seekbell.db.runtime import create_database_engine, migrate, schema_revision
@@ -62,7 +61,11 @@ def test_linuxdo_upgrade_preserves_old_data_and_never_installs_or_enables(tmp_pa
             assert not session.get(Website, "linuxdo").enabled
             source = session.get(Source, "linuxdo-rss")
             assert source.url == LinuxDoAdapter.rss_url and source.interval_seconds == 60
-            assert not source.enabled and not session.get(SourceState, source.id).initialized
+            assert not source.enabled
+            assert not session.scalar(
+                text("SELECT initialized FROM source_states WHERE source_id = :id"),
+                {"id": source.id},
+            )
     finally:
         engine.dispose()
 
@@ -189,9 +192,21 @@ def test_linuxdo_api_installation_capabilities_periods_and_task_isolation(tmp_pa
         assert site["interval"] == 60 and not site["enabled"]
         assert (
             client.put(
-                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 10}
+                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 9}
             ).status_code
             == 422
+        )
+        assert (
+            client.put(
+                "/api/manage/websites/linuxdo", json={"enabled": True, "interval": 10}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.put(
+                "/api/manage/websites/linuxdo", json={"enabled": False, "interval": 60}
+            ).status_code
+            == 200
         )
         key = target(client)
         values = {**task_values(key), "website_id": "linuxdo"}

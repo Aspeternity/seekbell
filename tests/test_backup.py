@@ -532,6 +532,25 @@ def older_archive(archive, tmp_path):
             connection.execute("DROP TABLE system_events")
             connection.execute("ALTER TABLE system_events_old RENAME TO system_events")
             connection.execute("CREATE INDEX ix_system_events_at ON system_events (at, id)")
+            # Before 0025 there were no state cycles, hotlist probes, or split request buckets.
+            connection.execute("DROP TABLE hotlist_probes")
+            connection.execute("DROP TABLE hotlist_runtime_states")
+            for col in ("state_generation", "state_reset_at", "state_reset_reason"):
+                connection.execute(f"ALTER TABLE source_states DROP COLUMN {col}")
+            connection.execute("ALTER TABLE source_probes DROP COLUMN state_generation")
+            for col in (
+                "engine_backoff_until",
+                "engine_backoff_engine_id",
+                "engine_backoff_code",
+                "engine_backoff_failures",
+                "site_cooldown_until",
+                "site_cooldown_code",
+                "site_cooldown_engine_id",
+                "site_cooldown_failures",
+                "rate_limit_until",
+                "rate_limit_failures",
+            ):
+                connection.execute(f"ALTER TABLE website_request_states DROP COLUMN {col}")
             # Before 0024 there were no collector engines or per-run engine diagnostics.
             connection.execute("DROP TABLE source_run_metrics")
             connection.execute("DROP TABLE website_engine_settings")

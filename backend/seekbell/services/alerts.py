@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import threading
 import time
 from contextlib import suppress
 
@@ -32,6 +33,12 @@ MAX_DELAY_SECONDS = 86400
 REMINDERS = (0, 21600, 86400)
 REMIND_CHECK_SECONDS = 60
 RECOVERED_EARLY = "recovered_within_delay"
+CLOSE_REASONS = ("engine_switched", "manual_reset", "website_removed")
+CLOSE_REASON_LABELS = {
+    "engine_switched": "切换采集引擎",
+    "manual_reset": "手动重置状态",
+    "website_removed": "移除网站",
+}
 # Events that tell a target a fault exists; a recovery goes to whoever heard one of them.
 ANNOUNCING = ("fault", "reminder")
 # A source is retried no sooner than its interval, so a single failed round lasts at least
@@ -103,6 +110,55 @@ def observe(session, component, fault, *, label, code=None, at):
         recipients = _announced(session, component, state.generation)
     if settings.enabled:
         _queue(session, settings, event, recipients, at)
+    return event.id
+
+
+def close_fault(session, component, *, reason_code, at):
+    """Archive an active fault due to engine switch / manual reset / removal without fake recovery.
+
+    Cancels any unsent pending alert deliveries for this fault generation and records a
+    `phase='closed'` SystemEvent; NEVER queues a recovery notification.
+    """
+    if reason_code not in CLOSE_REASONS:
+        raise ValueError(f"Unsupported fault close reason: {reason_code}")
+    state = session.get(SystemState, component)
+    if state is None or not state.fault:
+        return None
+    generation = state.generation
+    label = state.label
+    state.fault = False
+    state.code = None
+    state.updated_at = at
+    session.flush()
+    event_ids = list(
+        session.scalars(
+            select(SystemEvent.id).where(
+                SystemEvent.component == component,
+                SystemEvent.generation == generation,
+            )
+        )
+    )
+    if event_ids:
+        for delivery in session.scalars(
+            select(AlertDelivery).where(
+                AlertDelivery.event_id.in_(event_ids),
+                AlertDelivery.result == "pending",
+            )
+        ):
+            delivery.result = "cancelled"
+            delivery.error_code = reason_code
+            delivery.finished_at = at
+    event = SystemEvent(
+        id=identifier(),
+        component=component,
+        generation=generation,
+        phase="closed",
+        label=label[:200],
+        code=reason_code,
+        at=at,
+    )
+    session.add(event)
+    session.flush()
     return event.id
 
 
@@ -438,6 +494,13 @@ class AlertWorker:
         self.clock, self.tick, self.timeout = clock, tick, timeout
         self.last_loop_at = None
         self.reminded_at = None
+        self._in_flight_lock = threading.Lock()
+        self._in_flight: set[str] = set()
+
+    def in_flight_ids(self) -> frozenset[str]:
+        """Snapshot AlertDelivery IDs currently sending in this worker."""
+        with self._in_flight_lock:
+            return frozenset(self._in_flight)
 
     def _remind(self, at):
         with write_session(self.engine) as session:
@@ -506,6 +569,8 @@ class AlertWorker:
     def _finish(self, key, result):
         with write_session(self.engine) as session:
             item = session.get(AlertDelivery, key)
+            if item is None:
+                return
             item.result, item.error_code, item.finished_at = (
                 result.status,
                 result.code,
@@ -517,19 +582,25 @@ class AlertWorker:
         if claim is None:
             return False
         key, snapshot, message = claim
-        result = SendResult(status="permanent_error", code="unsupported_notifier")
-        notifier = self.notifiers.get(snapshot["kind"])
-        if notifier:
-            try:
-                result = await asyncio.wait_for(notifier.send(snapshot, message), self.timeout)
-                if not isinstance(result, SendResult):
-                    result = SendResult(status="unknown", code="invalid_notifier_result")
-            except TimeoutError:
-                result = SendResult(status="unknown", code="send_timeout")
-            except Exception:
-                result = SendResult(status="unknown", code="notifier_exception")
-        await database_call(self._finish, key, result)
-        return True
+        with self._in_flight_lock:
+            self._in_flight.add(key)
+        try:
+            result = SendResult(status="permanent_error", code="unsupported_notifier")
+            notifier = self.notifiers.get(snapshot["kind"])
+            if notifier:
+                try:
+                    result = await asyncio.wait_for(notifier.send(snapshot, message), self.timeout)
+                    if not isinstance(result, SendResult):
+                        result = SendResult(status="unknown", code="invalid_notifier_result")
+                except TimeoutError:
+                    result = SendResult(status="unknown", code="send_timeout")
+                except Exception:
+                    result = SendResult(status="unknown", code="notifier_exception")
+            await database_call(self._finish, key, result)
+            return True
+        finally:
+            with self._in_flight_lock:
+                self._in_flight.discard(key)
 
     async def run(self, stop: asyncio.Event):
         while not stop.is_set():

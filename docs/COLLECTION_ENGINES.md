@@ -11,7 +11,7 @@ SeekBell 支持在单容器模块化单体架构下为每个内置监控网站�
 | **外置 FlareSolverr** | 外置服务 | 禁用 | SeekBell 复用 HTTPX 调用用户独立部署的 FlareSolverr 官方 HTTP API（`GET /` 与 `POST /v1`）。 |
 
 > [!NOTE]
-> P0 阶段不包含失败时自动切换引擎、代理池轮换、自定义网页抓取或自动打码。切换采集引擎不会清空历史帖子、去重账本（`SeenPost` / `DeliveredPost`）、已建立基线、热榜缓存或访问退避状态。
+> P0 阶段不包含失败时自动切换引擎、代理池轮换、自定义网页抓取或自动打码。切换采集引擎会清除本模块的本地故障与本地调度退避（仅独立保留服务端明确返回的 `Retry-After`），不会清空历史帖子、去重账本（`SeenPost` / `DeliveredPost`）、已建立基线或热榜缓存。
 
 ## 2. Docker Compose 外置服务示例
 
@@ -73,9 +73,9 @@ networks:
 
 - 仅支持 `http://` 或 `https://` 基础地址（如 `http://cloakbrowser:9222`），禁止在地址中附带用户名/密码、查询参数或锚点。
 - SeekBell 通过 `GET /json/version`（启用 GeoIP 时附加 `?geoip=true`）获取 CDP WebSocket 地址，并校验其与已配置的 CDP 服务同主机，拒绝跨主机重定向。
-- 每次采集任务使用独立的临时 `BrowserContext` 与 `Page`，任务结束、超时或取消时保证先取消/回收子任务并只清理自己创建的资源，绝不关闭其他客户端使用的共享浏览器或外部 Context。
-- **浏览器侧请求边界与体积限制**：
-  - SeekBell 在 `BrowserContext` 级别拦截请求，仅允许目标站主域及 Cloudflare 验证域的必要资源类型（`document` / `stylesheet` / `script` / `xhr` / `fetch`），拒绝私网/回环/CGNAT/云元数据/单标签内部主机名与混淆数字 IP。
+- 每次采集任务使用独立的临时 `BrowserContext`（`no_viewport=True`，不覆盖外置浏览器窗口/地区设置）与 `Page`，完整支持正常浏览器生命周期（在 `fetch_timeout` 总预算内自然完成 `load` / `networkidle`、同源跳转与异步 DOM 渲染，不因中间导航响应提前终止），以 HTTP 200 下实际提取到有效 RSS/JSON 数据作为采集成功标准；任务结束、超时或取消时保证先取消/回收子任务并只清理自己创建的资源，绝不关闭其他客户端使用的共享浏览器或外部 Context。
+- **浏览器侧安全边界与体积限制**：
+  - SeekBell 在 `BrowserContext` 级别执行 SSRF 防护与主框架同源限制：放行正常公网子资源与子框架，拒绝所有私网/回环/CGNAT/云元数据/单标签内部主机名、混淆数字 IP 及非 `http(s)` 协议，并拦截主框架跨源跳转。
   - 在完成主采集页创建并确立所有权后绑定弹窗监控，仅自动关闭非主页面的额外弹窗/新标签页（popup）。
   - 通过 CDP `Fetch.enable`（`Response` 阶段）在浏览器跟随 3xx `Location` 之前拦截跨主机/私网重定向，并结合 `Network.requestWillBeSent` 与重定向链复核兜底。
   - 响应体大小限制采用多层防御（`Content-Length` 响应头预检 + CDP `Network.enable` 资源缓冲上限 + `Network.dataReceived` 覆盖导航及 `response.body()` 阶段的尽最大努力流式提前中止 + `response.body()` 读取后权威字节数校验）；该机制**不是**外部 Chromium 进程内严格的零分配读前内存上限（与原生 HTTPX 的流式 `aiter_raw()` 字节截断不同，外部浏览器在页面/Context 中止完成前仍可能接收并缓存部分网络分块）。
@@ -117,8 +117,18 @@ networks:
   - 若网站的新帖引擎被禁用，但社区热榜配置为独立且可用的引擎，热榜仍可正常刷新（不受新帖优先策略阻塞）；
   - 重新启用引擎后，符合调度条件的采集与热榜刷新会自动恢复。
 
-## 6. 升级与回退说明
+## 6. 连接测试、运行状态重置、实机验收与升级回退说明
 
-- 本功能引入数据库迁移 **`0024_collection_engines`**（新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 三张表，并为 `source_probes`、`hotlist_snapshots` 增加诊断字段）。
+- **新帖与热榜连接测试**：网站配置抽屉内分别提供官方 RSS 连接测试与社区热榜连接测试（支持 `跟随新帖采集引擎` 解析），复用正式抓取与解析链路，展示已保存引擎、未保存草稿提醒、外置服务连通状态、HTTP 状态码、分阶段耗时、数据格式与有效条目数，不影响正式采集、历史记录、去重账本或热榜缓存。
+- **连接测试冷却与重置策略**：全站手动 RSS 与热榜连接测试统一采用按站独立的 **2 秒本地防连点冷却**，仅受 2 秒冷却与服务端明确返回的 `Retry-After` 约束。切换新帖/热榜实际采集引擎或通过运行中心各站独立的 **「重置运行状态」** 操作后，SeekBell 会开启新运行周期（清零当前失败次数、清除本模块本地故障与本地调度退避、将旧活动故障归档为 `已归档` 且不伪造恢复告警，仅独立保留服务端明确返回的 `Retry-After` 至到期）。热榜在保留旧缓存供展示的同时，会于正常请求预算允许时立即安排新周期首次验证，不再被动等待旧缓存刷新间隔到期。
+- **现有 Docker 环境验证官方持证 CloakBrowser 步骤**（注：官方持证 `cloakserve` 尚未在开发环境中实机联调，需在您的持证 Docker 环境验收）：
+  1. 在现有 Portainer Stack / Docker Compose 同内网中确认已部署持证的 `cloakhq/cloakbrowser`（`cloakserve`，使用您自有 `CLOAKBROWSER_LICENSE_KEY`，仅暴露内网 `9222` 端口，不向公网开放）。
+  2. 先备份现有 SeekBell 数据卷，再切换至 RC.2 候选镜像并确认健康检查与迁移 `0025_runtime_state_cycles` 正常完成。
+  3. 进入 **系统设置 → 采集引擎**：填写内网 CDP 地址（如 `http://cloakbrowser:9222`），点击 **测试连接** 确认服务连通性、浏览器版本与 GeoIP 状态后保存。
+  4. 进入 **监控网站 → 对应网站配置**：将新帖（及按需将热榜或设为 `跟随新帖`）切至 CloakBrowser 并保存；确认旧故障已归档且状态进入待验证，随后分别执行 **官方 RSS 连接测试** 与 **热榜连接测试**，核对 HTTP 状态、CDP 连接耗时、页面耗时、数据格式与有效条目数。
+  5. 在 **运行中心** 观察后台自动采集与热榜刷新状态，并验证手动 **「重置运行状态」**、独立 `Retry-After` 保护与双模式移除行为。
+- **数据库迁移与回退**：
+  - `0024_collection_engines`：新增 `collector_engines`、`website_engine_settings`、`source_run_metrics` 及探测/热榜引擎诊断字段。
+  - `0025_runtime_state_cycles`：新增 `hotlist_runtime_states`、`hotlist_probes`，为 `source_states` / `source_run_metrics` / `source_probes` 增加运行代次字段，为 `website_request_states` 拆分结构化退避/冷却/限流列，并扩展 `system_events` 支持 `closed` 故障归档。
 - 升级前务必先通过系统设置或命令行创建完整备份。
-- 如需回退到 schema `0023`（v0.9.3）或更早镜像，**不能**直接用旧镜像挂载已升级到 `0024` 的数据库卷，必须恢复对应的旧版本备份后再启动旧镜像。
+- 如需回退到 schema `0024`（`v0.10.0-rc.1`）或更早镜像，**不能**直接用旧镜像挂载已升级到 `0025` 的数据库卷，必须恢复对应的旧版本备份后再启动旧镜像。

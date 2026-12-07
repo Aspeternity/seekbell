@@ -49,9 +49,11 @@ def test_migration_0024_upgrades_existing_0023_atomically_with_httpx_defaults(tm
         event.remove(engine, "before_cursor_execute", fail_mid_migration)
         assert schema_revision(engine) == "0023_alert_reminders"
 
-        migrate(engine)
-        migrate(engine)
+        migrate(engine, "0024_collection_engines")
+        migrate(engine, "0024_collection_engines")
         assert schema_revision(engine) == "0024_collection_engines"
+        migrate(engine)
+        assert schema_revision(engine) == "0025_runtime_state_cycles"
         with Session(engine) as session:
             httpx_row = session.get(CollectorEngine, ENGINE_HTTPX)
             cloak_row = session.get(CollectorEngine, ENGINE_CLOAKBROWSER)

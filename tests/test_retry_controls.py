@@ -99,13 +99,13 @@ def test_manual_recovery_has_own_persistent_quota_and_schedules_real_collection(
                 assert not state.initialized and not state.needs_baseline
             with pytest.raises(ProbeConflict) as error:
                 await check(runner())
-            assert error.value.retry_after == 60
+            assert error.value.retry_after == 2
             now[0] = 2062
             assert (await runner().run_once()).status == "success"
             with Session(core.engine) as session:
                 state = session.get(SourceState, "linuxdo-rss")
                 assert state.initialized and state.failures == 0 and state.last_success_at == 2062
-            assert get_probe(core.engine, "linuxdo")["next_attempt_at"] == 2120
+            assert get_probe(core.engine, "linuxdo")["next_attempt_at"] == 2064
 
     asyncio.run(exercise())
     assert calls == [2060, 2062]
@@ -166,11 +166,12 @@ def test_failed_manual_probe_preserves_automatic_backoff_and_relimits_manual_req
             )
             now[0] = 2060
             data = await check(runner)
-            assert data["code"] == "access_challenge" and data["next_attempt_at"] == 2120
+            assert data["code"] == "access_challenge" and data["next_attempt_at"] == 2062
             assert budget.view("linuxdo") == (2660, "access_challenge")
-            with pytest.raises(ProbeConflict):
+            with pytest.raises(ProbeConflict) as err:
                 await check(runner)
-            now[0] = 2120
+            assert err.value.retry_after == 2
+            now[0] = 2062
             with pytest.raises(SourceDeferred):
                 async with budget.request("linuxdo"):
                     raise AssertionError("Automatic request ignored the backoff")
@@ -201,15 +202,16 @@ def test_cancelled_manual_request_keeps_quota_without_fabricating_failure(core):
         with pytest.raises(asyncio.CancelledError):
             await task
         restored = WebsiteRequestBudget(core.engine, clock=lambda: now[0])
-        now[0] = 2003
+        now[0] = 2001
         with pytest.raises(SourceDeferred, match="manual_cooldown"):
             async with restored.request("linuxdo", manual=True):
                 pass
         with Session(core.engine) as session:
             assert session.get(WebsiteRequestState, "linuxdo").failures == 0
+        now[0] = 2003
         async with restored.request("linuxdo"):
             pass
-        with pytest.raises(SourceDeferred, match="manual_cooldown"):
+        with pytest.raises(SourceDeferred, match="source_cooldown"):
             async with restored.request("linuxdo", manual=True):
                 pass
 
@@ -262,7 +264,7 @@ def test_successful_probe_keeps_healthy_automatic_schedule_unchanged(core):
                 clock=lambda: 2000,
             )
             result = await check(runner)
-            assert result["status"] == "success" and result["next_attempt_at"] == 2060
+            assert result["status"] == "success" and result["next_attempt_at"] == 2002
 
     asyncio.run(exercise())
     assert tables(core.engine) == before

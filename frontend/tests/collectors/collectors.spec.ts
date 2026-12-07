@@ -238,3 +238,181 @@ test('collector settings, website dual selectors, two-step disable and operation
 
   expect(errors).toEqual([])
 })
+
+test('rc2 connection tests, draft warnings, manual runtime reset and two-mode website removal', async ({
+  page,
+}) => {
+  const errors: string[] = []
+  page.on('pageerror', (error) => errors.push(error.message))
+
+  const csrf = (await (await page.request.get('/api/auth/status')).json()).csrf
+  const headers = { 'X-CSRF-Token': csrf }
+
+  // Ensure NodeSeek is installed with HTTPX and FlareSolverr is enabled as an alternative engine
+  const collectorsPayload = await (await page.request.get('/api/manage/collectors')).json()
+  const flare = collectorsPayload.engines.find((e: { id: string }) => e.id === 'flaresolverr')
+  await page.request.put('/api/manage/collectors/flaresolverr', {
+    headers,
+    data: {
+      enabled: true,
+      config: { url: 'http://flaresolverr.internal:8191', fetch_timeout: 50 },
+      revision: flare.revision,
+    },
+  })
+
+  const ws0 = await (await page.request.get('/api/manage/workspace')).json()
+  if (!ws0.websites.some((w: { id: string }) => w.id === 'nodeseek')) {
+    const added = await page.request.post('/api/manage/websites', {
+      headers,
+      data: { adapter_id: 'nodeseek' },
+    })
+    expect(added.ok()).toBe(true)
+  }
+  await page.request.put('/api/manage/websites/nodeseek', {
+    headers,
+    data: {
+      enabled: true,
+      interval: 60,
+      engine_id: 'httpx',
+      hotlist: { mode: 'recommended', intervals: {}, engine_id: 'follow' },
+    },
+  })
+
+  // 1. Open NodeSeek drawer: draft warning + independent Hotlist connection test
+  await page.goto('/#/websites')
+  await page
+    .locator('.website-card')
+    .filter({ hasText: 'NodeSeek' })
+    .getByRole('button', { name: '查看 NodeSeek 配置', exact: true })
+    .click()
+  const drawer = page.locator('.website-drawer')
+  await expect(drawer).toBeVisible()
+
+  // Selecting FlareSolverr without saving displays unsaved draft notices in both RSS & Hotlist test sections
+  await selectChoice(
+    page.getByRole('combobox', { name: '新帖采集引擎', exact: true }),
+    'flaresolverr',
+  )
+  await expect(drawer.locator('.connection-draft-warn')).toContainText('未保存的引擎修改')
+  await expect(drawer.locator('.hotlist-draft-warn')).toContainText('草稿尚未保存')
+
+  // Revert draft back to saved HTTPX
+  await selectChoice(page.getByRole('combobox', { name: '新帖采集引擎', exact: true }), 'httpx')
+  await expect(drawer.locator('.connection-draft-warn')).toHaveCount(0)
+
+  // Wait if a previous run triggered manual throttle
+  const prevHotlist = await (
+    await page.request.get('/api/manage/websites/nodeseek/hotlist-connection-test?period=hot')
+  ).json()
+  if (prevHotlist?.next_attempt_at) {
+    await expect
+      .poll(() => Date.now() / 1000, { timeout: 15000 })
+      .toBeGreaterThan(prevHotlist.next_attempt_at)
+  }
+
+  // Trigger real Hotlist connection test via synthetic_hotlists
+  await drawer.getByRole('button', { name: '测试热榜连接', exact: true }).click()
+  const hotlistConfirm = page.getByRole('dialog', { name: /测试 NodeSeek .*热榜连接？/ })
+  await expect(hotlistConfirm).toContainText('原生 HTTPX')
+  await expect(hotlistConfirm).toContainText('跟随新帖')
+  await expect(hotlistConfirm).toContainText('不影响正式热榜缓存')
+  await hotlistConfirm.getByRole('button', { name: '确认测试热榜', exact: true }).click()
+  await expect(drawer.locator('.hotlist-test-box')).toContainText('热榜连接与解析成功')
+  await expect(drawer.locator('.hotlist-test-box')).toContainText('有效榜单条目 12 条')
+  await expect(drawer.locator('.hotlist-test-box')).toContainText('JSON')
+
+  // Switch saved engine to FlareSolverr and verify previous HTTPX hotlist probe is isolated as old-cycle history
+  await selectChoice(
+    page.getByRole('combobox', { name: '新帖采集引擎', exact: true }),
+    'flaresolverr',
+  )
+  await drawer.getByRole('button', { name: '保存设置', exact: true }).click()
+  await expect(drawer.locator('.website-drawer-footer')).toContainText('设置已保存')
+  await expect(drawer.locator('.hotlist-history summary')).toContainText('历史测试（旧周期')
+
+  // Switch back to HTTPX so runtime stays healthy
+  await selectChoice(page.getByRole('combobox', { name: '新帖采集引擎', exact: true }), 'httpx')
+  await drawer.getByRole('button', { name: '保存设置', exact: true }).click()
+  await expect(drawer.locator('.website-drawer-footer')).toContainText('设置已保存')
+  await drawer.getByRole('button', { name: '关闭', exact: true }).click()
+
+  // 2. Operations Center: independent RSS & Hotlist manual runtime reset
+  await page.goto('/#/operations/status')
+  await expect(page.locator('#ops-panel-sources')).toContainText('NodeSeek')
+  const sourceRow = page.locator('#ops-panel-sources .ops-row').filter({ hasText: 'NodeSeek' })
+  if (
+    (await sourceRow.locator('.ops-toggle').isVisible()) &&
+    !(await sourceRow.evaluate((el) => el.classList.contains('open')))
+  ) {
+    await sourceRow.locator('.ops-toggle').click()
+  }
+  await sourceRow.getByRole('button', { name: '重置运行状态', exact: true }).click()
+  const resetSourceDialog = page.getByRole('dialog', { name: '重置「NodeSeek」的新帖运行状态？' })
+  await expect(resetSourceDialog).toContainText('清零当前连续失败次数')
+  await expect(resetSourceDialog).toContainText('保留所有网站配置')
+  await resetSourceDialog.getByRole('button', { name: '确认重置状态', exact: true }).click()
+  await expect(page.getByRole('status')).toContainText('已重置「NodeSeek」新帖运行状态')
+
+  // Switch to Hotlists tab and reset hotlist runtime state
+  await page.locator('#ops-tab-hotlists').click()
+  const hotlistRow = page.locator('#ops-panel-hotlists .ops-row').filter({ hasText: 'NodeSeek' })
+  await expect(hotlistRow).toBeVisible()
+  if (
+    (await hotlistRow.locator('.ops-toggle').isVisible()) &&
+    !(await hotlistRow.evaluate((el) => el.classList.contains('open')))
+  ) {
+    await hotlistRow.locator('.ops-toggle').click()
+  }
+  await hotlistRow.getByRole('button', { name: '重置运行状态', exact: true }).click()
+  const resetHotlistDialog = page.getByRole('dialog', {
+    name: '重置「NodeSeek」的社区热榜运行状态？',
+  })
+  await expect(resetHotlistDialog).toContainText('保留已有热榜缓存')
+  await resetHotlistDialog.getByRole('button', { name: '确认重置热榜状态', exact: true }).click()
+  await expect(page.getByRole('status')).toContainText('已重置「NodeSeek」热榜运行状态')
+
+  // 3. Two-mode WebsiteRemoveDialog: Option A (default keep data) + Option B (purge data)
+  await page.goto('/#/websites')
+  await page
+    .locator('.website-card')
+    .filter({ hasText: 'NodeSeek' })
+    .getByRole('button', { name: '查看 NodeSeek 配置', exact: true })
+    .click()
+  await drawer.getByRole('button', { name: '移除网站', exact: true }).click()
+  const removeDialog = page.getByRole('dialog', { name: '移除 NodeSeek？' })
+  await expect(removeDialog).toBeVisible()
+  await expect(removeDialog.locator('input[value="keep_data"]')).toBeChecked()
+  await removeDialog.getByRole('button', { name: '确认移除', exact: true }).click()
+  await expect(page.locator('.website-card').filter({ hasText: 'NodeSeek' })).toHaveCount(0)
+
+  // Re-add NodeSeek and test Option B (delete data with mandatory preview & checkbox guard)
+  const readded = await page.request.post('/api/manage/websites', {
+    headers,
+    data: { adapter_id: 'nodeseek' },
+  })
+  expect(readded.ok()).toBe(true)
+  await page.reload()
+  await page
+    .locator('.website-card')
+    .filter({ hasText: 'NodeSeek' })
+    .getByRole('button', { name: '查看 NodeSeek 配置', exact: true })
+    .click()
+  await drawer.getByRole('button', { name: '移除网站', exact: true }).click()
+  await expect(removeDialog).toBeVisible()
+  await removeDialog.locator('input[value="delete_data"]').check()
+  await expect(removeDialog.getByRole('list', { name: '待删除数据统计' })).toBeVisible()
+  const purgeBtn = removeDialog.getByRole('button', { name: '确认移除并删除数据', exact: true })
+  await expect(purgeBtn).toBeDisabled()
+  await removeDialog.locator('.remove-confirm-check input[type="checkbox"]').check()
+  await expect(purgeBtn).toBeEnabled()
+  await purgeBtn.click()
+  await expect(page.locator('.website-card').filter({ hasText: 'NodeSeek' })).toHaveCount(0)
+
+  // Restore NodeSeek for clean subsequent project execution
+  const restored = await page.request.post('/api/manage/websites', {
+    headers,
+    data: { adapter_id: 'nodeseek' },
+  })
+  expect(restored.ok()).toBe(true)
+  expect(errors).toEqual([])
+})

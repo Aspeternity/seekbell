@@ -5,6 +5,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from seekbell.collectors.base import strip_utf8_bom
 from seekbell.collectors.rss import parse_rss
 from seekbell.sites.labels import category_label
 from seekbell.sites.linuxdo import LinuxDoAdapter
@@ -24,6 +25,10 @@ def number(value):
 
 
 def parse_nodeseek_snapshot(raw, now):
+    if isinstance(raw, (bytes, bytearray)):
+        raw = strip_utf8_bom(bytes(raw))
+    elif isinstance(raw, str):
+        raw = raw.lstrip("\ufeff")
     data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get("posts"), list):
         raise ValueError("invalid_snapshot")
@@ -157,9 +162,8 @@ HOTLIST_SOURCES = {
         refresh_intervals={"hot": 900, "daily": 1800, "weekly": 3600},
         default_period="hot",
         format="rss",
-        staggered=("weekly",),
-        # A staggered list waits a minute for its first read; a week-old weekly list
-        # still shows at once after a long absence and refreshes quietly behind it.
+        staggered=(),
+        # Keep the 7-day retention window for weekly snapshots after a long absence.
         retention={"weekly": 7 * 86400},
     ),
 }

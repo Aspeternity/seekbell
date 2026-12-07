@@ -206,7 +206,7 @@ def test_cloakbrowser_rss_fetch_geoip_route_security_and_cleanup():
                 ),
                 (
                     FakeRequest("https://rss.nodeseek.com/logo.png", resource_type="image"),
-                    "abort:blockedbyclient",
+                    "continue",
                 ),
                 (
                     FakeRequest(
@@ -640,5 +640,365 @@ def test_flaresolverr_check_fetch_unwrapping_and_error_classification():
             assert big.value.code == "response_too_large"
         finally:
             await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_rc2_p0_01_flaresolverr_chromium118_json_xml_cdata_bom_and_challenge():
+    """Verify Chrome 118+ JSON wrapper, XML Viewer CDATA </div>, BOM, and 403 challenge."""
+    from seekbell.collectors.rss import parse_rss
+
+    async def scenario():
+        xml_with_div = (
+            "\ufeff<?xml version='1.0' encoding='UTF-8'?>"
+            "<rss version='2.0'><channel><title>T</title><item>"
+            "<guid>8801</guid><title>Post With HTML Div</title>"
+            "<link>https://nodeseek.com/post-8801-1</link>"
+            "<description><![CDATA[<div class='quote'>"
+            "Hello <div>nested</div></div>]]></description>"
+            "</item></channel></rss>"
+        )
+
+        async def handler(request):
+            body = json.loads(request.content.decode())
+            target = body["url"]
+            if target.endswith("/chrome118-json"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "application/json"},
+                            "response": (
+                                '<html><head><meta name="color-scheme" content="light dark">'
+                                "</head><body><pre>\ufeff"
+                                '{"updated_at":1700000000,"posts":[{"post":{"id":1,"title":"A"}}]}'
+                                '</pre><div class="json-formatter-container"></div></body></html>'
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/xml-viewer-cdata"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "application/rss+xml"},
+                            "response": (
+                                "<html><head></head><body>"
+                                '<div id="webkit-xml-viewer-source-xml">'
+                                f"{xml_with_div}"
+                                '</div><div class="header"><span>XML Tree</span></div>'
+                                "</body></html>"
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/fake-html-with-formatter-text"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 200,
+                            "headers": {"Content-Type": "text/html"},
+                            "response": (
+                                '<html><body><pre>{"a":1}</pre>'
+                                '<div class="json-formatter-container">Real page text</div>'
+                                "</body></html>"
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/http-403-challenge"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "solution": {
+                            "url": target,
+                            "status": 403,
+                            "headers": {"Content-Type": "text/html", "Retry-After": "45"},
+                            "response": (
+                                "<!DOCTYPE html><html><head><title>Just a moment...</title>"
+                                "</head><body>Checking browser</body></html>"
+                            ),
+                        },
+                    },
+                )
+            if target.endswith("/solver-challenge-timeout"):
+                return httpx.Response(
+                    500,
+                    json={
+                        "status": "error",
+                        "message": (
+                            "Error: Error solving the challenge. Timeout after 10.0 seconds."
+                        ),
+                    },
+                )
+            return httpx.Response(500)
+
+        engine = FlareSolverrEngine(transport=httpx.MockTransport(handler))
+        cfg = {"url": "http://flaresolverr:8191", "fetch_timeout": 30}
+        try:
+            jres = await engine.fetch(
+                FetchRequest(
+                    url="https://api.bimg.eu.org/chrome118-json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            parsed = json.loads(jres.body.decode("utf-8"))
+            assert parsed["posts"][0]["post"]["title"] == "A"
+
+            rres = await engine.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/xml-viewer-cdata",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            feed = parse_rss(rres.body)
+            assert len(feed.entries) == 1
+            assert feed.entries[0].title == "Post With HTML Div"
+            assert "nested" in (feed.entries[0].summary or "")
+
+            with pytest.raises(SourceFailure) as bad_html:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://api.bimg.eu.org/fake-html-with-formatter-text",
+                        expected_format="json",
+                        website_id="nodeseek",
+                        accept="application/json",
+                    ),
+                    cfg,
+                )
+            assert bad_html.value.code == "unexpected_content_type"
+
+            with pytest.raises(SourceFailure) as chal403:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/http-403-challenge",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert chal403.value.code == "access_challenge"
+            assert chal403.value.http_status == 403
+            assert chal403.value.retry_after == 45
+
+            with pytest.raises(SourceFailure) as solver_chal:
+                await engine.fetch(
+                    FetchRequest(
+                        url="https://linux.do/solver-challenge-timeout",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert solver_chal.value.code == "access_challenge"
+            assert solver_chal.value.http_status is None
+        finally:
+            await engine.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_rc2_p0_01_cloakbrowser_no_viewport_and_subframe_routing():
+    """Verify CloakBrowser uses no_viewport=True and separates main/subframe routing."""
+
+    async def scenario():
+        seen_context_kwargs = []
+
+        class RecordingBrowser(FakeBrowser):
+            async def new_context(self, **kwargs):
+                seen_context_kwargs.append(dict(kwargs))
+                return await super().new_context(**kwargs)
+
+        class RecordingPW(FakePlaywright):
+            async def connect_over_cdp(self, ws_url, *, timeout=10000):
+                b = RecordingBrowser(self._goto_impl)
+                self.browsers.append(b)
+                return b
+
+        async def goto_impl(page, url, timeout):
+            return FakeResponse(
+                url=url,
+                status=200,
+                headers={"Content-Type": "application/rss+xml"},
+                body=b"\xef\xbb\xbf" + rss([{"id": 9102}]),
+            )
+
+        pw = RecordingPW(goto_impl)
+        eng = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await eng.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 20},
+            )
+            assert res.status_code == 200
+            assert not res.body.startswith(b"\xef\xbb\xbf")
+            assert seen_context_kwargs and seen_context_kwargs[0].get("no_viewport") is True
+
+            assert not eng._route_allowed(
+                "https://rss.nodeseek.com/",
+                "https://cdn.nodeseek.com/frame",
+                is_nav=True,
+                res_type="document",
+                is_main_frame=True,
+            )
+            assert eng._route_allowed(
+                "https://rss.nodeseek.com/",
+                "https://cdn.nodeseek.com/frame",
+                is_nav=True,
+                res_type="document",
+                is_main_frame=False,
+            )
+            assert eng._route_allowed(
+                "https://rss.nodeseek.com/",
+                "https://cdn.example/frame",
+                is_nav=True,
+                res_type="document",
+                is_main_frame=False,
+            )
+            assert "service_workers" not in seen_context_kwargs[0]
+            assert not eng._route_allowed(
+                "https://rss.nodeseek.com/",
+                "http://127.0.0.1:8080/admin",
+                is_nav=True,
+                res_type="document",
+                is_main_frame=False,
+            )
+        finally:
+            await eng.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_flaresolverr_and_cloakbrowser_valid_data_first_even_with_challenge_title_or_header():
+    """HTTP 200 valid RSS/JSON succeeds despite leftover cf-mitigated header or challenge text."""
+
+    async def scenario():
+        challenge_title_rss = rss(
+            [{"id": 9801, "title": "Just a moment... cf-chl-opt discussion", "author": "alice"}]
+        ).decode("utf-8")
+        challenge_title_json = (
+            '<html><body><pre>{"items": [{"title": "Just a moment... cf-chl-opt"}]}'
+            "</pre></body></html>"
+        )
+
+        # 1. FlareSolverr: HTTP 200 valid RSS with leftover cf-mitigated header -> SUCCESS
+        def flare_handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1" and payload["url"].endswith("/rss.xml"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "startTimestamp": 1000,
+                        "endTimestamp": 1200,
+                        "solution": {
+                            "url": payload["url"],
+                            "status": 200,
+                            "headers": {
+                                "content-type": "application/rss+xml",
+                                "cf-mitigated": "challenge",
+                            },
+                            "response": challenge_title_rss,
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "startTimestamp": 1000,
+                    "endTimestamp": 1200,
+                    "solution": {
+                        "url": payload["url"],
+                        "status": 200,
+                        "headers": {"content-type": "text/html"},
+                        "response": challenge_title_json,
+                    },
+                },
+            )
+
+        flare = FlareSolverrEngine(transport=httpx.MockTransport(flare_handler))
+        try:
+            r_rss = await flare.fetch(
+                FetchRequest(
+                    url="https://rss.nodeseek.com/rss.xml",
+                    expected_format="rss",
+                    website_id="nodeseek",
+                    accept="application/rss+xml",
+                ),
+                {"url": "http://flaresolverr:8191", "fetch_timeout": 30},
+            )
+            assert r_rss.status_code == 200 and b"9801" in r_rss.body
+
+            r_json = await flare.fetch(
+                FetchRequest(
+                    url="https://api.bimg.eu.org/hot.json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                {"url": "http://flaresolverr:8191", "fetch_timeout": 30},
+            )
+            assert r_json.status_code == 200 and json.loads(r_json.body)["items"][0][
+                "title"
+            ].startswith("Just a moment")
+        finally:
+            await flare.aclose()
+
+        # 2. CloakBrowser: HTTP 200 wrapped JSON containing challenge keywords -> SUCCESS
+        async def goto_impl(page, url, timeout):
+            return FakeResponse(
+                url=url,
+                status=200,
+                headers={"Content-Type": "text/html", "cf-mitigated": "challenge"},
+                body=challenge_title_json.encode("utf-8"),
+            )
+
+        pw = FakePlaywright(goto_impl)
+        cloak = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw),
+        )
+        try:
+            res = await cloak.fetch(
+                FetchRequest(
+                    url="https://api.bimg.eu.org/hot.json",
+                    expected_format="json",
+                    website_id="nodeseek",
+                    accept="application/json",
+                ),
+                {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 20},
+            )
+            assert res.status_code == 200
+            assert json.loads(res.body)["items"][0]["title"] == "Just a moment... cf-chl-opt"
+        finally:
+            await cloak.aclose()
 
     asyncio.run(scenario())

@@ -10,11 +10,16 @@ from seekbell.api.auth import require_admin
 from seekbell.api.history import Paging
 from seekbell.collectors.base import ENGINE_HTTPX, EngineId, HotlistEngineId
 from seekbell.db.models import (
+    HotlistProbe,
+    HotlistRuntimeState,
     NotificationTarget,
     OverviewPreferences,
     Post,
     Source,
+    SourceProbe,
+    SourceRun,
     SourceState,
+    SystemState,
     Task,
     TaskVersion,
     Website,
@@ -28,19 +33,28 @@ from seekbell.domain.rules import Rule, evaluate
 from seekbell.services import operations
 from seekbell.services.collectors import (
     engine_summaries,
+    resolve_hotlist_engine,
     save_website_engines,
+    website_engine_settings,
     website_engine_status,
 )
 from seekbell.services.configuration import Configuration, TargetDeleteChanged, TargetInUse
+from seekbell.services.hotlist_probe import check_hotlist, get_hotlist_probe
 from seekbell.services.hotlist_settings import configuration as hotlist_configuration
 from seekbell.services.hotlist_settings import validate_settings as validate_hotlist_settings
 from seekbell.services.request_budget import request_state
 from seekbell.services.rule_trial import trial_history
 from seekbell.services.rule_values import normalized_rule
 from seekbell.services.runtime import status as runtime_status
+from seekbell.services.runtime_state import reset_hotlist_cycle, reset_source_cycle
 from seekbell.services.source_probe import ProbeConflict, get_probe
-from seekbell.services.task_websites import applies_to
+from seekbell.services.website_removal import (
+    WebsiteRemovalConflict,
+    remove_preview,
+    remove_website_data,
+)
 from seekbell.sites.categories import NODESEEK_ALIASES, category_options
+from seekbell.sites.hotlists import HOTLIST_SOURCES
 from seekbell.sites.registry import BUILTIN_ADAPTERS, WebsiteId, validate_rule_capabilities
 
 router = APIRouter(prefix="/api/manage", dependencies=[Depends(require_admin)])
@@ -69,6 +83,11 @@ class WebsiteUpdate(Input):
     interval: int = Field(ge=10, le=3600)
     engine_id: EngineId | None = None
     hotlist: HotlistSettingsInput | None = None
+
+
+class WebsiteRemoveInput(Input):
+    delete_data: bool = False
+    confirmation: str | None = Field(default=None, min_length=16, max_length=128)
 
 
 class WebsiteSelection(Input):
@@ -135,6 +154,13 @@ def websites(session):
                 "engine_status": eng["hotlist_status_code"],
             }
         enabled = website.enabled and source.enabled
+        pending_verify = bool(
+            state.state_reset_at is not None
+            and state.failures == 0
+            and state.last_error_code is None
+            and (state.last_attempt_at is None or state.last_attempt_at < state.state_reset_at)
+        )
+        now = time.time()
         result.append(
             {
                 "id": website.id,
@@ -155,12 +181,18 @@ def websites(session):
                 "engine_available": eng["rss_available"],
                 "engine_status": eng["rss_status_code"],
                 "hotlist": hotlist_cfg,
+                "failures": int(state.failures or 0),
+                "pending_verify": pending_verify and enabled and eng["rss_available"],
                 "health": "error"
                 if (
-                    state.last_error_code
-                    or request_state(session, website.id, time.time())[1]
-                    or (enabled and not eng["rss_available"])
+                    (enabled and not eng["rss_available"])
+                    or (
+                        not pending_verify
+                        and (state.last_error_code or request_state(session, website.id, now)[1])
+                    )
                 )
+                else "pending"
+                if pending_verify
                 else "healthy"
                 if state.last_success_at
                 else "pending",
@@ -223,6 +255,8 @@ def workspace(request: Request):
 
 @router.post("/websites", status_code=201)
 def add_website(values: WebsiteInput, request: Request):
+    now = time.time()
+    new_hotlist_gen = None
     with write_session(request.app.state.engine) as session:
         if session.get(WebsiteInstallation, values.adapter_id):
             raise HTTPException(409, "该网站已添加。")
@@ -230,7 +264,8 @@ def add_website(values: WebsiteInput, request: Request):
         source = session.scalar(select(Source).where(Source.website_id == website.id))
         website.enabled = False
         source.enabled = False
-        session.get(SourceState, source.id).needs_baseline = True
+        state = session.get(SourceState, source.id)
+        state.needs_baseline = True
         position = (session.scalar(select(func.max(WebsiteInstallation.position))) or 0) + 1
         session.add(WebsiteInstallation(website_id=values.adapter_id, position=position))
         if session.get(WebsiteEngineSettings, values.adapter_id) is None:
@@ -241,12 +276,62 @@ def add_website(values: WebsiteInput, request: Request):
                     hotlist_engine_id=ENGINE_HTTPX,
                 )
             )
+        # M02: If this site had prior runtime state/faults/probes (for example, removed in
+        # RC.1 before 0025 existed), start a clean runtime cycle and archive any legacy fault.
+        sys_state = session.get(SystemState, "source:" + source.id)
+        hl_rt = session.get(HotlistRuntimeState, values.adapter_id)
+        has_legacy_source_state = bool(
+            (state.failures or 0) > 0
+            or state.last_error_code is not None
+            or state.last_attempt_at is not None
+            or state.state_reset_at is not None
+            or session.get(SourceProbe, source.id) is not None
+            or (sys_state is not None and sys_state.fault)
+            or session.scalar(select(SourceRun.id).where(SourceRun.source_id == source.id).limit(1))
+            is not None
+        )
+        if has_legacy_source_state:
+            reset_source_cycle(
+                session,
+                values.adapter_id,
+                reason="website_removed",
+                at=now,
+                mark_baseline=True,
+            )
+        has_legacy_hotlist_state = values.adapter_id in HOTLIST_SOURCES and bool(
+            has_legacy_source_state
+            or (hl_rt is not None and hl_rt.state_reset_at is not None)
+            or session.scalar(
+                select(HotlistProbe.period)
+                .where(HotlistProbe.website_id == values.adapter_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_legacy_hotlist_state:
+            hl_res = reset_hotlist_cycle(
+                session, values.adapter_id, reason="website_removed", at=now
+            )
+            new_hotlist_gen = hl_res["state_generation"]
+    if new_hotlist_gen is not None:
+        hotlists = getattr(request.app.state, "hotlists", None)
+        if hotlists is not None:
+            hotlists.reset_site(
+                values.adapter_id,
+                state_generation=new_hotlist_gen,
+                clear_cache=False,
+                nudge=False,
+            )
     return {"id": values.adapter_id}
 
 
 @router.put("/websites/{key}")
 def update_website(key: str, values: WebsiteUpdate, request: Request):
     wake_hotlists = False
+    rss_switched = False
+    hotlist_switched = False
+    new_hotlist_gen = None
+    now = time.time()
     with write_session(request.app.state.engine) as session:
         installed(session, key)
         adapter = BUILTIN_ADAPTERS.get(key)
@@ -254,6 +339,8 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
             raise HTTPException(422, "采集间隔小于该网站支持的最小值。")
         website = session.get(Website, key)
         source = session.scalar(select(Source).where(Source.website_id == key))
+        old_rss_engine, _ = website_engine_settings(session, key)
+        _, old_effective_hotlist = resolve_hotlist_engine(session, key)
         hotlist_engine_id = values.hotlist.engine_id if values.hotlist is not None else None
         if values.hotlist is not None:
             try:
@@ -274,6 +361,15 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
                 )
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
+            new_rss_engine, _ = website_engine_settings(session, key)
+            _, new_effective_hotlist = resolve_hotlist_engine(session, key)
+            if new_rss_engine != old_rss_engine:
+                reset_source_cycle(session, key, reason="engine_switched", at=now)
+                rss_switched = True
+            if key in HOTLIST_SOURCES and new_effective_hotlist != old_effective_hotlist:
+                hl_reset = reset_hotlist_cycle(session, key, reason="engine_switched", at=now)
+                hotlist_switched = True
+                new_hotlist_gen = hl_reset["state_generation"]
             wake_hotlists = True
         # A hotlist-only or engine-only edit must not move the monitoring schedule or baseline.
         if not (
@@ -287,7 +383,6 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
             website.enabled = source.enabled = values.enabled
             source.interval_seconds = values.interval
             if values.enabled:
-                now = time.time()
                 if state.failures:
                     earliest = (
                         state.last_attempt_at + values.interval
@@ -295,41 +390,95 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
                         else now
                     )
                     state.next_attempt_at = max(now, state.next_attempt_at, earliest)
-                elif not was_enabled:
+                elif not was_enabled or rss_switched:
                     state.next_attempt_at = now
                 elif state.last_attempt_at is not None:
                     state.next_attempt_at = max(now, state.last_attempt_at + values.interval)
-    if wake_hotlists:
+    if rss_switched:
+        runtime = getattr(request.app.state, "runtime", None)
+        sources = getattr(runtime, "sources", None)
+        runner = sources.get(key) if isinstance(sources, dict) else None
+        if runner is not None and hasattr(runner, "clear_busy"):
+            runner.clear_busy()
+    if hotlist_switched:
+        hotlists = getattr(request.app.state, "hotlists", None)
+        if hotlists is not None:
+            hotlists.reset_site(
+                key, state_generation=new_hotlist_gen, clear_cache=False, nudge=True
+            )
+    elif wake_hotlists:
         hotlists = getattr(request.app.state, "hotlists", None)
         if hotlists is not None:
             hotlists.wake(nudge=True)
     return {"ok": True}
 
 
+def _inflight_delivery_ids(request: Request) -> tuple[frozenset[str], frozenset[str]]:
+    manual_svc = getattr(request.app.state, "manual_sending", None)
+    manual_ids = (
+        manual_svc.in_flight_ids()
+        if manual_svc is not None and hasattr(manual_svc, "in_flight_ids")
+        else frozenset()
+    )
+    runtime = getattr(request.app.state, "runtime", None)
+    alert_worker = getattr(runtime, "alerts", None)
+    alert_ids = (
+        alert_worker.in_flight_ids()
+        if alert_worker is not None and hasattr(alert_worker, "in_flight_ids")
+        else frozenset()
+    )
+    return manual_ids, alert_ids
+
+
+@router.get("/websites/{key}/remove-preview")
+def website_remove_preview(key: WebsiteId, request: Request):
+    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
+    try:
+        return remove_preview(
+            request.app.state.engine,
+            key,
+            at=time.time(),
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
+        )
+    except WebsiteRemovalConflict as error:
+        raise HTTPException(409, str(error)) from None
+
+
 @router.delete("/websites/{key}")
-def remove_website(key: str, request: Request):
-    with write_session(request.app.state.engine) as session:
-        installed(session, key)
-        if session.scalar(
-            select(Task.id)
-            .join(
-                TaskVersion,
-                (TaskVersion.task_id == Task.id) & (TaskVersion.version == Task.current_version),
-            )
-            .where(applies_to(key), Task.deleted_at.is_(None))
-            .limit(1)
-        ):
-            raise HTTPException(409, "请先处理该网站关联的任务。")
-        session.get(Website, key).enabled = False
-        source = session.scalar(select(Source).where(Source.website_id == key))
-        source.enabled = False
-        session.get(SourceState, source.id).needs_baseline = True
-        eng = session.get(WebsiteEngineSettings, key)
-        if eng is not None:
-            eng.rss_engine_id = ENGINE_HTTPX
-            eng.hotlist_engine_id = ENGINE_HTTPX
-        session.delete(session.get(WebsiteInstallation, key))
-    return {"ok": True}
+async def remove_website(
+    key: WebsiteId, request: Request, values: WebsiteRemoveInput | None = None
+):
+    delete_data = bool(values.delete_data) if values is not None else False
+    confirmation = values.confirmation if values is not None else None
+    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
+    try:
+        result = await database_call(
+            remove_website_data,
+            request.app.state.engine,
+            key,
+            delete_data=delete_data,
+            confirmation=confirmation,
+            at=time.time(),
+            active_manual_ids=active_manual_ids,
+            active_alert_ids=active_alert_ids,
+        )
+    except WebsiteRemovalConflict as error:
+        raise HTTPException(409, str(error)) from None
+    runtime = getattr(request.app.state, "runtime", None)
+    sources = getattr(runtime, "sources", None)
+    runner = sources.get(key) if isinstance(sources, dict) else None
+    if runner is not None and hasattr(runner, "clear_busy"):
+        runner.clear_busy()
+    hotlists = getattr(request.app.state, "hotlists", None)
+    if hotlists is not None:
+        await hotlists.reset_site_async(
+            key,
+            state_generation=result["hotlist_generation"],
+            clear_cache=delete_data,
+            nudge=True,
+        )
+    return result
 
 
 def validate_task(values, request, key=None):
@@ -483,10 +632,49 @@ class ConnectionInput(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
+class HotlistConnectionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    period: str | None = Field(default=None, min_length=1, max_length=32)
+
+
 @router.post("/websites/{key}/connection-test")
 async def connection_test(key: WebsiteId, values: ConnectionInput, request: Request):
     try:
         return await request.app.state.runtime.check_source(key)
+    except ProbeConflict as error:
+        headers = {"Retry-After": str(error.retry_after)} if error.retry_after else None
+        raise HTTPException(
+            429 if error.retry_after else 409, str(error), headers=headers
+        ) from None
+
+
+@router.get("/websites/{key}/hotlist-connection-test")
+def hotlist_connection_result(
+    key: WebsiteId, request: Request, period: str | None = Query(default=None, max_length=32)
+):
+    with Session(request.app.state.engine) as session:
+        installed(session, key)
+    try:
+        return get_hotlist_probe(request.app.state.engine, key, period)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    except ProbeConflict as error:
+        raise HTTPException(409, str(error)) from None
+
+
+@router.post("/websites/{key}/hotlist-connection-test")
+async def hotlist_connection_test(
+    key: WebsiteId, request: Request, values: HotlistConnectionInput | None = None
+):
+    hotlists = getattr(request.app.state, "hotlists", None)
+    if hotlists is None:
+        raise HTTPException(409, "热榜服务当前不可用。")
+    try:
+        return await check_hotlist(
+            hotlists, key, values.period if values else None, engine=request.app.state.engine
+        )
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
     except ProbeConflict as error:
         headers = {"Retry-After": str(error.retry_after)} if error.retry_after else None
         raise HTTPException(
@@ -529,3 +717,66 @@ def operations_problem(key: str, request: Request):
         )
     except operations.MissingProblem as error:
         raise HTTPException(404, str(error)) from None
+
+
+@router.post("/operations/sources/{key}/reset")
+async def reset_operations_source(key: WebsiteId, request: Request):
+    now = time.time()
+
+    def _apply():
+        with write_session(request.app.state.engine) as session:
+            installed(session, key)
+            return reset_source_cycle(session, key, reason="manual_reset", at=now)
+
+    result = await database_call(_apply)
+    runtime = getattr(request.app.state, "runtime", None)
+    sources = getattr(runtime, "sources", None)
+    runner = sources.get(key) if isinstance(sources, dict) else None
+    if runner is not None and hasattr(runner, "clear_busy"):
+        runner.clear_busy()
+    wait = result["wait"]
+    return {
+        "ok": True,
+        "website_id": result["website_id"],
+        "source_id": result["source_id"],
+        "state_generation": result["state_generation"],
+        "reset_at": result["reset_at"],
+        "fault_archived": result["fault_archived"],
+        "site_cooldown_until": wait["site_limit_until"] or None,
+        "site_cooldown_reason": wait["site_limit_reason"],
+        "site_cooldown_code": wait["site_limit_code"],
+        "site_cooldown_label": operations.WAIT_REASON_LABELS.get(wait["site_limit_reason"]),
+    }
+
+
+@router.post("/operations/hotlists/{key}/reset")
+async def reset_operations_hotlist(key: WebsiteId, request: Request):
+    if key not in HOTLIST_SOURCES:
+        raise HTTPException(404, "该网站未提供社区热榜。")
+    now = time.time()
+
+    def _apply():
+        with write_session(request.app.state.engine) as session:
+            installed(session, key)
+            return reset_hotlist_cycle(session, key, reason="manual_reset", at=now)
+
+    result = await database_call(_apply)
+    hotlists = getattr(request.app.state, "hotlists", None)
+    if hotlists is not None:
+        await hotlists.reset_site_async(
+            key,
+            state_generation=result["state_generation"],
+            clear_cache=False,
+            nudge=True,
+        )
+    wait = result["wait"]
+    return {
+        "ok": True,
+        "website_id": result["website_id"],
+        "state_generation": result["state_generation"],
+        "reset_at": result["reset_at"],
+        "site_cooldown_until": wait["site_limit_until"] or None,
+        "site_cooldown_reason": wait["site_limit_reason"],
+        "site_cooldown_code": wait["site_limit_code"],
+        "site_cooldown_label": operations.WAIT_REASON_LABELS.get(wait["site_limit_reason"]),
+    }

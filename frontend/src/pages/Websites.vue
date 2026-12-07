@@ -2,6 +2,7 @@
 import AppSelect from '../components/AppSelect.vue'
 import WebsiteHotlistSettings from '../components/WebsiteHotlistSettings.vue'
 import WebsiteConnectionTest from '../components/WebsiteConnectionTest.vue'
+import WebsiteRemoveDialog from '../components/WebsiteRemoveDialog.vue'
 import {
   engineLabel,
   engineShortLabel,
@@ -22,7 +23,6 @@ import {
   formatTime,
   confirmAction,
   addWebsite,
-  removeWebsite,
 } from '../store'
 import { websiteCatalog, websiteDefinition } from '../websites'
 import type { InstalledWebsite } from '../websites'
@@ -32,6 +32,7 @@ const emit = defineEmits<{
   navigate: [path: string]
 }>()
 const mutating = ref(false)
+const removeTarget = ref<{ id: string; name: string } | null>(null)
 const search = ref(''),
   filter = ref('all'),
   catalogSearch = ref('')
@@ -61,9 +62,11 @@ const status = (w: InstalledWebsite) =>
       ? '后台未运行'
       : w.health === 'error'
         ? '连接异常'
-        : w.health === 'healthy'
-          ? '采集正常'
-          : '等待首次采集'
+        : w.pending_verify
+          ? '待验证'
+          : w.health === 'healthy'
+            ? '采集正常'
+            : '等待首次采集'
 const statusClass = (w: InstalledWebsite) =>
   !w.enabled || !runtime.active ? 'neutral' : w.health === 'healthy' ? 'yes' : 'unknown'
 const linked = (id: string) => state.tasks.filter((t) => t.websiteIds.includes(id))
@@ -261,22 +264,11 @@ function remove() {
     notify('请先移除该网站关联的监控任务。')
     return
   }
-  confirmAction(
-    '移除 ' + definition.value?.name + '？',
-    '移除该网站的采集配置，已有内容与投递历史保留。之后可以从内置网站库重新添加。',
-    async () => {
-      if (mutating.value) return
-      mutating.value = true
-      try {
-        if (await removeWebsite(w.id)) close()
-      } catch (e) {
-        error.value = (e as Error).message
-      } finally {
-        mutating.value = false
-      }
-    },
-    '确认移除',
-  )
+  removeTarget.value = { id: w.id, name: definition.value?.name || w.id }
+}
+function onWebsiteRemoved() {
+  removeTarget.value = null
+  close()
 }
 function leaveTo(targetPath: string) {
   const navigate = () => {
@@ -619,6 +611,10 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
             :config="selected.hotlist"
             :collectors="collectorList"
             :rss-engine-id="draft.engineId"
+            :website-id="selected.id"
+            :website-name="definition.name"
+            :saved-hotlist-engine-id="selected.hotlist.engine_id"
+            :saved-rss-engine-id="selected.engine_id"
             :disabled="mutating"
             @open-collectors="openCollectors"
           />
@@ -626,6 +622,8 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
             :key="selected.id"
             :website-id="selected.id"
             :name="definition.name"
+            :saved-engine-id="selected.engine_id"
+            :draft-engine-id="draft.engineId"
           />
           <section class="drawer-section">
             <div class="drawer-section-title">
@@ -650,8 +648,8 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
               <p>
                 {{
                   linked(selected.id).length
-                    ? '请先移除关联任务，再移除网站。历史记录会保留。'
-                    : '已有内容与投递历史保留，之后可以重新添加。'
+                    ? '请先移除关联任务，再移除网站。'
+                    : '移除时可选择保留历史数据，或同时删除属于该网站的业务数据。'
                 }}
               </p>
             </div>
@@ -674,4 +672,12 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
       </template>
     </div>
   </dialog>
+  <WebsiteRemoveDialog
+    v-if="removeTarget"
+    :key="removeTarget.id"
+    :website-id="removeTarget.id"
+    :name="removeTarget.name"
+    @close="removeTarget = null"
+    @removed="onWebsiteRemoved"
+  />
 </template>

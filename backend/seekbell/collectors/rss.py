@@ -14,6 +14,7 @@ from seekbell.collectors.base import (
     ENGINE_HTTPX,
     FetchRequest,
     FetchResult,
+    strip_utf8_bom,
 )
 from seekbell.collectors.httpx_engine import HttpxEngine
 from seekbell.collectors.manager import CollectionEngineManager, EngineSnapshot
@@ -60,6 +61,7 @@ def local_name(tag: str) -> str:
 def parse_rss(data: bytes, *, max_bytes: int = MAX_RESPONSE_BYTES) -> ParsedFeed:
     if len(data) > max_bytes:
         raise SourceFailure("response_too_large")
+    data = strip_utf8_bom(data)
     try:
         root = ElementTree.fromstring(
             data, forbid_dtd=True, forbid_entities=True, forbid_external=True
@@ -175,6 +177,7 @@ class RssCollector:
         engine_config: dict | None = None,
         engine_snapshot: EngineSnapshot | None = None,
         timeout: float | None = None,
+        is_current=None,
     ) -> tuple[ParsedFeed, FetchResult]:
         if engine_snapshot is not None and not engine_snapshot.available:
             raise SourceFailure(
@@ -202,6 +205,8 @@ class RssCollector:
             **({"manual": True} if manual else {}),
             timeout=timeout,
             timeout_error_code="timeout" if engine_id == ENGINE_HTTPX else "page_load_timeout",
+            engine_id=engine_id,
+            is_current=is_current,
         ):
             return await self._fetch(
                 url,

@@ -308,10 +308,15 @@ def test_manual_migration_preserves_existing_data_and_rolls_back(tmp_path):
     engine = create_database_engine(Settings(data_dir=tmp_path))
     try:
         migrate(engine, "0005_history")
+        cols = (
+            "source_id, initialized, needs_baseline, last_attempt_at, last_success_at, "
+            "last_error_code, failures, next_attempt_at, previous_window, window_count, "
+            "possible_gap, last_gap_at"
+        )
         with engine.begin() as connection:
             before = list(
                 connection.execute(
-                    text("SELECT * FROM source_states WHERE source_id='nodeseek-rss'")
+                    text(f"SELECT {cols} FROM source_states WHERE source_id='nodeseek-rss'")
                 )
             )
 
@@ -327,15 +332,23 @@ def test_manual_migration_preserves_existing_data_and_rolls_back(tmp_path):
         assert "manual_deliveries" not in inspect(engine).get_table_names()
         migrate(engine)
         migrate(engine)
-        assert schema_revision(engine) == "0024_collection_engines"
+        assert schema_revision(engine) == "0025_runtime_state_cycles"
         with engine.connect() as connection:
             assert (
                 list(
                     connection.execute(
-                        text("SELECT * FROM source_states WHERE source_id='nodeseek-rss'")
+                        text(f"SELECT {cols} FROM source_states WHERE source_id='nodeseek-rss'")
                     )
                 )
                 == before
+            )
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT state_generation FROM source_states WHERE source_id='nodeseek-rss'"
+                    )
+                ).scalar_one()
+                == 1
             )
     finally:
         engine.dispose()

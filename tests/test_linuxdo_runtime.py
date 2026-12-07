@@ -454,7 +454,7 @@ DAILY = "https://linux.do/top.rss?period=daily"
 WEEKLY = "https://linux.do/top.rss?period=weekly"
 
 
-def test_linuxdo_hot_and_daily_go_at_once_and_weekly_a_minute_later(core):
+def test_linuxdo_weekly_hotlist_is_not_staggered_and_uses_normal_2s_spacing(core):
     async def run():
         now, calls = [2000], []
         budget = WebsiteRequestBudget(core.engine, clock=lambda: now[0])
@@ -463,29 +463,18 @@ def test_linuxdo_hot_and_daily_go_at_once_and_weekly_a_minute_later(core):
             transport=httpx.MockTransport(rss_handler(calls)),
             clock=lambda: now[0],
         )
-        # Even with weekly selected, the time-sensitive lists go first.
         service.catalog = lambda: [("linuxdo", ["weekly", "hot", "daily"])]
         service.viewed_at = now[0]
         try:
             assert await service.warm_once() == 2002
-            assert calls == [HOT]
-            lists = (await service._board())["lists"]
-            assert [(row["period"], row["status"], row["error_code"]) for row in lists] == [
-                ("weekly", "unavailable", None),
-                ("hot", "ready", None),
-                ("daily", "waiting", "source_cooldown"),
-            ]
+            assert calls == [WEEKLY]
             now[0] = 2002
-            assert await service.warm_once() == 2062
-            assert calls == [HOT, DAILY]
-            # The weekly wait leaves its state and the board alone.
-            tag = (await service._board())["tag"]
-            now[0] = 2061
-            assert await service.warm_once() == 2062 and len(calls) == 2
-            assert (await service._board())["tag"] == tag
-            now[0] = 2062
+            assert await service.warm_once() == 2004
+            assert calls == [WEEKLY, HOT]
+            now[0] = 2004
+            # viewed_at=2000 + VIEW_GRACE(900) = 2900 caps next warm wakeup.
             assert await service.warm_once() == 2900
-            assert calls == [HOT, DAILY, WEEKLY]
+            assert calls == [WEEKLY, HOT, DAILY]
             with Session(core.engine) as session:
                 assert session.get(WebsiteRequestState, "linuxdo").failures == 0
         finally:
@@ -494,7 +483,7 @@ def test_linuxdo_hot_and_daily_go_at_once_and_weekly_a_minute_later(core):
     asyncio.run(run())
 
 
-def test_weekly_waits_for_hot_and_daily_due_within_a_minute(core):
+def test_linuxdo_weekly_refreshes_immediately_when_due_without_minute_stagger(core):
     async def run():
         now, sent = [2000], []
         calls = rss_handler([])
@@ -519,7 +508,7 @@ def test_weekly_waits_for_hot_and_daily_due_within_a_minute(core):
             for second in range(5700, 5900):
                 now[0] = second
                 await service.warm_once()
-            assert sent == [(5730, HOT), (5800, DAILY), (5860, WEEKLY)]
+            assert sent == [(5700, WEEKLY), (5730, HOT), (5800, DAILY)]
         finally:
             await service.aclose()
 
@@ -569,9 +558,8 @@ def test_failed_refresh_logs_only_the_list_and_fixed_code(core, caplog):
     assert "SECRET-BODY" not in caplog.text and "cf-mitigated" not in caplog.text
 
 
-def test_entering_after_a_long_absence_stays_within_three_requests_a_minute(core):
-    """Linux DO challenged the fourth request within about a minute; collection runs
-    once a minute, so hot and daily may share a minute with it but weekly may not."""
+def test_entering_after_a_long_absence_respects_collection_priority_without_weekly_stagger(core):
+    """All due hotlists refresh in catalog order with 2s spacing while yielding to due RSS."""
 
     async def run():
         install(core.engine, "linuxdo")
@@ -598,7 +586,7 @@ def test_entering_after_a_long_absence_stays_within_three_requests_a_minute(core
         service.viewed_at = 2000
         rss_due = 2005
         try:
-            for second in range(2000, 2200):
+            for second in range(2000, 2080):
                 now[0] = second
                 if second >= rss_due:
                     async with budget.request("linuxdo"):
@@ -607,9 +595,9 @@ def test_entering_after_a_long_absence_stays_within_three_requests_a_minute(core
                     with write_session(core.engine) as session:
                         session.get(SourceState, "linuxdo-rss").next_attempt_at = rss_due
                 await service.warm_once()
-            assert hotlists == [DAILY, HOT, WEEKLY]
-            assert sent == [2000, 2002, 2005, 2062, 2065, 2125, 2185]
-            assert all(sum(at <= other < at + 60 for other in sent) <= 3 for at in sent)
+            assert hotlists == [WEEKLY, DAILY, HOT]
+            # 2000: weekly, 2002: daily, 2004: yields to due RSS at 2005, 2007: hot, 2065: next RSS.
+            assert sent == [2000, 2002, 2005, 2007, 2065]
         finally:
             await service.aclose()
 

@@ -7,7 +7,13 @@ import Pagination from '../components/Pagination.vue'
 import ProblemDrawer from '../components/ProblemDrawer.vue'
 import ReadRegion from '../components/ReadRegion.vue'
 import { channelMeta } from '../shared'
-import { request } from '../store'
+import {
+  confirmAction,
+  notify,
+  request,
+  resetOperationsHotlist,
+  resetOperationsSource,
+} from '../store'
 import { useRemote } from '../history'
 import { untilShown } from '../viewReady'
 import {
@@ -97,6 +103,72 @@ const selected = ref<{ eventId: string | null; problem?: Problem }>()
 const openProblem = (problem: Problem) => (selected.value = { eventId: problem.event_id, problem })
 const openHistory = (row: ProblemRow) => (selected.value = { eventId: row.id })
 
+const resetting = reactive(new Set<string>())
+function resetSource(row: SourceRow) {
+  const key = 's:' + row.website_id
+  if (resetting.has(key)) return
+  const cooldownNote =
+    row.wait?.site_limit_until && row.wait.site_limit_label
+      ? `注意：当前存在服务端明确返回的 Retry-After（解除于 ${stamp(row.wait.site_limit_until)}），重置后会继续遵守至到期。`
+      : ''
+  confirmAction(
+    `重置「${row.name}」的新帖运行状态？`,
+    `将清零当前连续失败次数、归档当前活动故障、清除本模块产生的本地故障与调度退避并将状态置为待验证。保留所有网站配置、监控任务、历史帖子、投递记录、去重账本与已建立的基线；不影响热榜、其他网站或后台服务。${cooldownNote}`,
+    async () => {
+      if (resetting.has(key)) return
+      resetting.add(key)
+      try {
+        const res = await resetOperationsSource(row.website_id)
+        refresh()
+        if (res.site_cooldown_until) {
+          notify(
+            `已重置「${row.name}」新帖运行状态；当前仍有${res.site_cooldown_label || '服务端 Retry-After'}，解除于 ${stamp(res.site_cooldown_until)}。`,
+          )
+        } else {
+          notify(`已重置「${row.name}」新帖运行状态，新周期已进入待验证。`)
+        }
+      } catch (error) {
+        notify((error as Error).message)
+      } finally {
+        resetting.delete(key)
+      }
+    },
+    '确认重置状态',
+  )
+}
+function resetHotlist(site: HotlistSite) {
+  const key = 'h:' + site.website_id
+  if (resetting.has(key)) return
+  const cooldownNote =
+    site.wait?.site_limit_until && site.wait.site_limit_label
+      ? `注意：当前存在服务端明确返回的 Retry-After（解除于 ${stamp(site.wait.site_limit_until)}），重置后会继续遵守至到期。`
+      : ''
+  confirmAction(
+    `重置「${site.name}」的社区热榜运行状态？`,
+    `将清零热榜失败计数与本模块产生的本地调度退避并将状态置为待验证，重新安排热榜刷新。保留已有热榜缓存，不影响新帖采集、其他网站或后台服务。${cooldownNote}`,
+    async () => {
+      if (resetting.has(key)) return
+      resetting.add(key)
+      try {
+        const res = await resetOperationsHotlist(site.website_id)
+        refresh()
+        if (res.site_cooldown_until) {
+          notify(
+            `已重置「${site.name}」热榜运行状态；当前仍有${res.site_cooldown_label || '服务端 Retry-After'}，解除于 ${stamp(res.site_cooldown_until)}。`,
+          )
+        } else {
+          notify(`已重置「${site.name}」热榜运行状态，新周期已进入待验证。`)
+        }
+      } catch (error) {
+        notify((error as Error).message)
+      } finally {
+        resetting.delete(key)
+      }
+    },
+    '确认重置热榜状态',
+  )
+}
+
 // Phones show healthy rows folded and problem rows open; a tap flips either.
 const flipped = reactive(new Set<string>())
 const rowOpen = (key: string, issue: boolean) => issue !== flipped.has(key)
@@ -117,6 +189,7 @@ const sourceIdle = (row: SourceRow) => row.fetch.state === 'none'
 function sourceState(row: SourceRow): { tone: Tone; text: string } {
   const blocked = sourceSteps(row).find((step) => severe(step.node.tone))
   if (blocked) return { tone: blocked.node.tone, text: blocked.label + blocked.node.label }
+  if (row.pending_verify) return { tone: 'wait', text: '待验证' }
   if (row.schedule.tone !== 'ok') return { tone: row.schedule.tone, text: row.schedule.label }
   return { tone: 'ok', text: '正常' }
 }
@@ -133,6 +206,14 @@ function sourceMetricsText(row: SourceRow): string {
   const timing = formatTimingBreakdown(run)
   if (timing) parts.push('耗时 ' + timing)
   if (run.item_count != null) parts.push(run.item_count + ' 条')
+  return parts.join(' · ')
+}
+function sourcePreviousRunText(row: SourceRow): string {
+  const prev = row.previous_run
+  if (!prev) return ''
+  const parts = ['最近一次历史采集：' + (prev.engine_label || engineShortLabel(prev.engine_id))]
+  if (prev.status === 'failure' && prev.code) parts.push('失败 ' + prev.code)
+  else if (prev.status === 'success') parts.push('成功')
   return parts.join(' · ')
 }
 function hotlistMetricsText(site: HotlistSite, item: HotlistSite['lists'][number]): string {
@@ -371,11 +452,13 @@ const hotlistUniform = (site: HotlistSite) =>
 const statusLabels: Record<ProblemRow['status'], string> = {
   ongoing: '进行中',
   recovered: '已恢复',
+  archived: '已归档',
   paused: '已暂停',
 }
 const statusBadges: Record<ProblemRow['status'], string> = {
   ongoing: 'rose',
   recovered: 'green',
+  archived: 'neutral',
   paused: 'neutral',
 }
 function lastedText(row: ProblemRow) {
@@ -540,6 +623,14 @@ await untilShown(() => status.ready() && history.ready())
                   <span v-if="row.last_success_at" :title="stamp(row.last_success_at)"
                     >最近成功 {{ ago(row.last_success_at) }}</span
                   >
+                  <button
+                    type="button"
+                    class="text-link ops-reset-action"
+                    :disabled="resetting.has('s:' + row.website_id)"
+                    @click="resetSource(row)"
+                  >
+                    {{ resetting.has('s:' + row.website_id) ? '重置中…' : '重置运行状态' }}
+                  </button>
                 </p>
                 <ol v-else class="ops-steps">
                   <li
@@ -562,7 +653,15 @@ await untilShown(() => status.ready() && history.ready())
                   </li>
                 </ol>
                 <p v-if="!sourceIdle(row)" class="ops-row-times">
+                  <span v-if="row.pending_verify || (row.failures ?? 0) > 0"
+                    >当前连续失败 {{ row.failures ?? 0 }} 次</span
+                  >
                   <span v-if="sourceMetricsText(row)">{{ sourceMetricsText(row) }}</span>
+                  <span
+                    v-else-if="sourcePreviousRunText(row)"
+                    :title="row.previous_run ? stamp(row.previous_run.at) : ''"
+                    >{{ sourcePreviousRunText(row) }}</span
+                  >
                   <span :title="stamp(row.last_success_at)"
                     >最近成功 {{ ago(row.last_success_at) }}</span
                   >
@@ -574,6 +673,14 @@ await untilShown(() => status.ready() && history.ready())
                   <span v-if="row.gap_at" class="tone-warn" :title="stamp(row.gap_at)"
                     >可能漏帖 {{ stamp(row.gap_at) }}</span
                   >
+                  <button
+                    type="button"
+                    class="text-link ops-reset-action"
+                    :disabled="resetting.has('s:' + row.website_id)"
+                    @click="resetSource(row)"
+                  >
+                    {{ resetting.has('s:' + row.website_id) ? '重置中…' : '重置运行状态' }}
+                  </button>
                 </p>
               </div>
             </article>
@@ -727,6 +834,20 @@ await untilShown(() => status.ready() && history.ready())
                     >
                   </li>
                 </ol>
+                <p class="ops-row-times">
+                  <span v-if="site.wait?.site_limit_until && site.wait?.site_limit_label">
+                    {{ site.wait.site_limit_label }} · 解除于
+                    {{ stamp(site.wait.site_limit_until) }}
+                  </span>
+                  <button
+                    type="button"
+                    class="text-link ops-reset-action"
+                    :disabled="resetting.has('h:' + site.website_id)"
+                    @click="resetHotlist(site)"
+                  >
+                    {{ resetting.has('h:' + site.website_id) ? '重置中…' : '重置运行状态' }}
+                  </button>
+                </p>
               </div>
             </article>
           </template>
@@ -796,7 +917,10 @@ await untilShown(() => status.ready() && history.ready())
                 <strong>{{ row.label }}</strong>
                 <span
                   >{{ row.summary }}
-                  <code v-if="row.code" class="ops-code">{{ row.code }}</code></span
+                  <code v-if="row.code" class="ops-code">{{ row.code }}</code>
+                  <template v-if="row.close_reason_label">
+                    · {{ row.close_reason_label }}
+                  </template></span
                 >
               </span>
               <span class="ops-history-time">{{ stamp(row.started_at) }}</span>
@@ -1194,10 +1318,16 @@ await untilShown(() => status.ready() && history.ready())
 .ops-idle {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px 16px;
   margin: 0;
   color: var(--muted);
   font-size: 12px;
+}
+.ops-reset-action {
+  margin-left: auto;
+  font-size: 12px;
+  white-space: nowrap;
 }
 .ops-dot {
   flex: none;

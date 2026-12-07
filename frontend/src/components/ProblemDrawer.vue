@@ -47,7 +47,14 @@ const facts = computed(() =>
   [
     { key: '开始时间', value: stamp(started.value) },
     { key: record.value?.ended_at ? '持续' : '已持续', value: lasted.value },
-    { key: '恢复时间', value: record.value?.ended_at ? stamp(record.value.ended_at) : '' },
+    {
+      key: record.value?.status === 'archived' ? '归档时间' : '恢复时间',
+      value: record.value?.ended_at ? stamp(record.value.ended_at) : '',
+    },
+    {
+      key: '结束原因',
+      value: record.value?.close_reason_label || '',
+    },
     { key: '失败次数', value: failures.value === null ? '' : failures.value + ' 次' },
     { key: '错误码', value: code.value || '' },
     {
@@ -63,9 +70,11 @@ const facts = computed(() =>
 const statusText = computed(() =>
   record.value?.status === 'recovered'
     ? '已恢复'
-    : record.value?.status === 'paused'
-      ? '已暂停'
-      : '',
+    : record.value?.status === 'archived'
+      ? `已归档${record.value.close_reason_label ? '（' + record.value.close_reason_label + '）' : ''}`
+      : record.value?.status === 'paused'
+        ? '已暂停'
+        : '',
 )
 const verifyPath = computed(() => {
   const verify = record.value?.verify
@@ -78,6 +87,7 @@ const alertPhases: Record<string, string> = {
   fault: '故障通知',
   reminder: '仍未恢复提醒',
   recovery: '恢复通知',
+  closed: '已归档',
 }
 const alertLabels: Record<string, string> = {
   ...resultLabels,

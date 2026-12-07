@@ -69,7 +69,7 @@ class LinuxDoAdapter:
     rss_url: str = LINUXDO_RSS_URL
     capabilities: frozenset[str] = frozenset({"title", "summary", "category"})
     default_interval: int = 60
-    minimum_interval: int = 60
+    minimum_interval: int = 10
 
     post_id = staticmethod(topic_id)
 

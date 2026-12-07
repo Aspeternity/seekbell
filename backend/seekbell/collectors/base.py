@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import html
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -250,8 +251,12 @@ def is_json_content_type(content_type: str | None, *, allow_empty: bool = True) 
     return kind in JSON_CONTENT_TYPES or kind.endswith("+json")
 
 
+def strip_utf8_bom(data: bytes) -> bytes:
+    return data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+
+
 def looks_like_html(data: bytes) -> bool:
-    head = data.lstrip()[:256].lower()
+    head = strip_utf8_bom(data).lstrip()[:256].lower()
     return (
         head.startswith(b"<!doctype html")
         or head.startswith(b"<html")
@@ -263,12 +268,16 @@ def looks_like_html(data: bytes) -> bool:
 def looks_like_challenge_html(data: bytes) -> bool:
     if not looks_like_html(data):
         return False
-    sample = data[:65536].lower()
+    sample = strip_utf8_bom(data)[:65536].lower()
     return any(marker in sample for marker in CHALLENGE_MARKERS)
 
 
 class _BarePreExtractor(HTMLParser):
-    """Extract text strictly from Chrome's plain-text/JSON <html><body><pre> wrapper."""
+    """Extract text strictly from Chrome's plain-text/JSON <html><body><pre> wrapper.
+
+    Also tolerates Chromium 118+'s empty <div class="json-formatter-container"></div>
+    sibling emitted next to <pre> when rendering JSON responses.
+    """
 
     ALLOWED_SHELL = frozenset({"html", "head", "meta", "title", "link", "style", "body", "pre"})
 
@@ -277,10 +286,22 @@ class _BarePreExtractor(HTMLParser):
         self.valid = True
         self.pre_count = 0
         self.in_pre = False
+        self.formatter_div_depth = 0
         self.parts: list[str] = []
 
     def handle_starttag(self, tag, attrs):
         lower = tag.lower()
+        if lower == "div" and not self.in_pre:
+            attr_map = {str(k).lower(): str(v or "") for k, v in attrs}
+            classes = set(attr_map.get("class", "").split())
+            if "json-formatter-container" in classes and self.formatter_div_depth == 0:
+                self.formatter_div_depth = 1
+                return
+            self.valid = False
+            return
+        if self.formatter_div_depth > 0:
+            self.valid = False
+            return
         if lower not in self.ALLOWED_SHELL:
             self.valid = False
             return
@@ -292,8 +313,11 @@ class _BarePreExtractor(HTMLParser):
             self.in_pre = True
 
     def handle_endtag(self, tag):
-        if tag.lower() == "pre":
+        lower = tag.lower()
+        if lower == "pre":
             self.in_pre = False
+        elif lower == "div" and self.formatter_div_depth > 0:
+            self.formatter_div_depth -= 1
 
     def handle_data(self, data):
         if self.in_pre:
@@ -303,10 +327,47 @@ class _BarePreExtractor(HTMLParser):
             self.valid = False
 
 
-_XML_VIEWER_RE = re.compile(
-    r'<div\s+id=["\']webkit-xml-viewer-source-xml["\'][^>]*>(.*?)</div>',
+_XML_VIEWER_OPEN_RE = re.compile(
+    r'<div\b[^>]*\bid=["\']webkit-xml-viewer-source-xml["\'][^>]*>',
+    re.IGNORECASE,
+)
+_XML_VIEWER_TOKEN_RE = re.compile(
+    r"<!\[CDATA\[.*?\]\]>|<div\b[^>]*>|</div\s*>",
     re.DOTALL | re.IGNORECASE,
 )
+
+
+def _extract_xml_viewer(raw_text: str) -> str | None:
+    """Extract inner XML from Chrome's webkit-xml-viewer-source-xml with balanced <div> scanning."""
+    match = _XML_VIEWER_OPEN_RE.search(raw_text)
+    if match is None:
+        return None
+    start = match.end()
+    depth = 1
+    for token in _XML_VIEWER_TOKEN_RE.finditer(raw_text, start):
+        piece = token.group(0)
+        lower = piece.lower()
+        if lower.startswith("<![cdata["):
+            continue
+        if lower.startswith("</div"):
+            depth -= 1
+            if depth == 0:
+                return raw_text[start : token.start()]
+        elif lower.startswith("<div") and not lower.rstrip().endswith("/>"):
+            depth += 1
+    return None
+
+
+def _looks_like_xml_feed(text: str) -> bool:
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith(("<?xml", "<rss", "<feed")):
+        return True
+    if stripped.startswith("<!--"):
+        end_comment = stripped.find("-->")
+        if end_comment != -1:
+            after = stripped[end_comment + 3 :].lstrip("\ufeff \t\r\n")
+            return after.startswith(("<?xml", "<rss", "<feed"))
+    return False
 
 
 def unwrap_browser_document(raw_text: str, expected_format: Literal["rss", "json"]) -> bytes | None:
@@ -315,37 +376,63 @@ def unwrap_browser_document(raw_text: str, expected_format: Literal["rss", "json
     Real HTML pages (including challenge or error pages) always return None so they are
     never misclassified as empty or valid structured feeds.
     """
-    stripped = raw_text.lstrip()
+    stripped = raw_text.lstrip("\ufeff \t\r\n")
     if expected_format == "json":
         if stripped.startswith(("{", "[")):
-            return raw_text.encode("utf-8")
+            return stripped.encode("utf-8")
         if looks_like_html(raw_text.encode("utf-8", errors="ignore")):
             parser = _BarePreExtractor()
             parser.feed(raw_text)
             parser.close()
             if parser.valid and parser.pre_count == 1:
-                inner = "".join(parser.parts).strip()
+                inner = "".join(parser.parts).lstrip("\ufeff \t\r\n").rstrip()
                 if inner.startswith(("{", "[")):
                     return inner.encode("utf-8")
         return None
     # RSS / XML
-    if stripped.startswith(("<?xml", "<rss")):
-        return raw_text.encode("utf-8")
+    if _looks_like_xml_feed(stripped):
+        return stripped.encode("utf-8")
     raw_bytes = raw_text.encode("utf-8", errors="ignore")
     if looks_like_html(raw_bytes):
-        viewer = _XML_VIEWER_RE.search(raw_text)
-        if viewer:
-            inner = viewer.group(1).strip()
-            if inner.startswith(("<?xml", "<rss")):
+        viewer_inner = _extract_xml_viewer(raw_text)
+        if viewer_inner is not None:
+            inner = viewer_inner.lstrip("\ufeff \t\r\n").rstrip()
+            if inner.startswith(("&lt;?xml", "&lt;rss", "&lt;feed")):
+                inner = html.unescape(inner).lstrip("\ufeff \t\r\n").rstrip()
+            if _looks_like_xml_feed(inner):
                 return inner.encode("utf-8")
         parser = _BarePreExtractor()
         parser.feed(raw_text)
         parser.close()
         if parser.valid and parser.pre_count == 1:
-            inner = "".join(parser.parts).strip()
-            if inner.startswith(("<?xml", "<rss")):
+            inner = "".join(parser.parts).lstrip("\ufeff \t\r\n").rstrip()
+            if _looks_like_xml_feed(inner):
                 return inner.encode("utf-8")
     return None
+
+
+def classify_external_service_status(
+    engine_id: str,
+    *,
+    status: str | None = None,
+    code: str | None = None,
+    http_status: int | None = None,
+    available: bool = True,
+) -> str:
+    """Summarize external engine service connectivity independently of target-site HTTP errors."""
+    if engine_id == ENGINE_HTTPX:
+        return "builtin"
+    if not available or code in ENGINE_CONFIG_BLOCKED_CODES:
+        return "unavailable"
+    if code in ("browser_busy", "license_concurrency_limit"):
+        return "busy"
+    if code in ("engine_unreachable", "cdp_connect_failed", "engine_response_error"):
+        return "unreachable"
+    if status == "success" or http_status is not None:
+        return "connected"
+    if code in ("page_load_timeout", "access_challenge", "response_too_large"):
+        return "connected"
+    return "unknown"
 
 
 @dataclass(frozen=True)

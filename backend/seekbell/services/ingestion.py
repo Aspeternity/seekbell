@@ -21,13 +21,16 @@ from seekbell.db.models import (
     TaskEvaluation,
     TaskVersion,
     Website,
+    WebsiteInstallation,
 )
 from seekbell.db.transactions import write_session
 from seekbell.domain.delivery import SourcePolicy
 from seekbell.domain.posts import Diagnostic, PostBatch, PostFields
 from seekbell.domain.rules import Rule, evaluate
 from seekbell.services.alerts import observe
+from seekbell.services.collectors import website_engine_settings
 from seekbell.services.configuration import identifier, target_snapshot
+from seekbell.services.request_budget import clear_resolved_retry_after, record_retry_after
 from seekbell.services.task_websites import applies_to
 from seekbell.sites.labels import website_label
 
@@ -49,6 +52,29 @@ class Ingestion:
         self.engine = engine
         self.source_policy = source_policy or SourcePolicy()
 
+    @staticmethod
+    def _cycle_matches(
+        session: Session,
+        source: Source,
+        state: SourceState,
+        *,
+        expected_generation: int | None,
+        expected_engine_id: str | None,
+        require_installed: bool,
+    ) -> bool:
+        if (
+            expected_generation is not None
+            and int(state.state_generation or 1) != expected_generation
+        ):
+            return False
+        if expected_engine_id is not None:
+            rss_id, _ = website_engine_settings(session, source.website_id)
+            if rss_id != expected_engine_id:
+                return False
+        return not (
+            require_installed and session.get(WebsiteInstallation, source.website_id) is None
+        )
+
     def record_engine_blocked(
         self,
         source_id: str,
@@ -56,6 +82,9 @@ class Ingestion:
         *,
         engine_id: str,
         at: float,
+        expected_generation: int | None = None,
+        expected_engine_id: str | None = None,
+        require_installed: bool = False,
     ) -> bool:
         """Record a config-blocked engine transition once without piling up failures or backoff."""
         if re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
@@ -65,6 +94,15 @@ class Ingestion:
             state = session.get(SourceState, source_id)
             if source is None or state is None:
                 raise ValueError("Unknown source")
+            if not self._cycle_matches(
+                session,
+                source,
+                state,
+                expected_generation=expected_generation,
+                expected_engine_id=expected_engine_id,
+                require_installed=require_installed,
+            ):
+                return False
             if state.last_error_code == code:
                 return False
             state.last_attempt_at = at
@@ -79,6 +117,7 @@ class Ingestion:
                     run_id=run.id,
                     engine_id=engine_id,
                     duration_ms=0,
+                    state_generation=int(state.state_generation or 1),
                 )
             )
             observe(
@@ -100,7 +139,10 @@ class Ingestion:
         retry_after: float | None = None,
         jitter: float = 0,
         metrics: dict | None = None,
-    ) -> float:
+        expected_generation: int | None = None,
+        expected_engine_id: str | None = None,
+        require_installed: bool = False,
+    ) -> float | None:
         if re.fullmatch(r"[a-z0-9_]{1,80}", code) is None:
             code = "source_error"
         with write_session(self.engine) as session:
@@ -108,6 +150,15 @@ class Ingestion:
             state = session.get(SourceState, source_id)
             if source is None or state is None:
                 raise ValueError("Unknown source")
+            if not self._cycle_matches(
+                session,
+                source,
+                state,
+                expected_generation=expected_generation,
+                expected_engine_id=expected_engine_id,
+                require_installed=require_installed,
+            ):
+                return None
             state.failures += 1
             state.last_attempt_at = at
             state.last_error_code = code
@@ -115,20 +166,22 @@ class Ingestion:
                 source.interval_seconds,
                 self.source_policy.retry_delay(state.failures, retry_after) + max(0, jitter),
             )
+            if retry_after is not None and retry_after > 0:
+                record_retry_after(session, source.website_id, retry_after, at=at, code=code)
             run = SourceRun(source_id=source_id, at=at, status="failure", code=code)
             session.add(run)
-            if metrics is not None:
-                session.flush()
-                session.add(
-                    SourceRunMetric(
-                        run_id=run.id,
-                        engine_id=metrics.get("engine_id") or "httpx",
-                        duration_ms=metrics.get("duration_ms"),
-                        connect_ms=metrics.get("connect_ms"),
-                        page_ms=metrics.get("page_ms"),
-                        http_status=metrics.get("http_status"),
-                    )
+            session.flush()
+            session.add(
+                SourceRunMetric(
+                    run_id=run.id,
+                    engine_id=(metrics or {}).get("engine_id") or "httpx",
+                    duration_ms=(metrics or {}).get("duration_ms"),
+                    connect_ms=(metrics or {}).get("connect_ms"),
+                    page_ms=(metrics or {}).get("page_ms"),
+                    http_status=(metrics or {}).get("http_status"),
+                    state_generation=int(state.state_generation or 1),
                 )
+            )
             observe(
                 session,
                 "source:" + source_id,
@@ -140,13 +193,30 @@ class Ingestion:
             return state.next_attempt_at
 
     def ingest(
-        self, source_id: str, batch: PostBatch, *, at: float, metrics: dict | None = None
+        self,
+        source_id: str,
+        batch: PostBatch,
+        *,
+        at: float,
+        metrics: dict | None = None,
+        expected_generation: int | None = None,
+        expected_engine_id: str | None = None,
+        require_installed: bool = False,
     ) -> IngestReport:
         with write_session(self.engine) as session:
             source = session.get(Source, source_id)
             state = session.get(SourceState, source_id)
             if source is None or state is None:
                 raise ValueError("Unknown source")
+            if not self._cycle_matches(
+                session,
+                source,
+                state,
+                expected_generation=expected_generation,
+                expected_engine_id=expected_engine_id,
+                require_installed=require_installed,
+            ):
+                return IngestReport("stale_discarded")
             website = session.get(Website, source.website_id)
             if not source.enabled or not website.enabled:
                 return IngestReport("paused")
@@ -316,6 +386,8 @@ class Ingestion:
             state.needs_baseline = False
             state.last_attempt_at = state.last_success_at = at
             state.last_error_code = None
+            if source.website_id != "linuxdo":
+                clear_resolved_retry_after(session, source.website_id, at=at)
             state.failures = 0
             state.next_attempt_at = at + source.interval_seconds
             if window:
@@ -335,18 +407,18 @@ class Ingestion:
                 diagnostics=[asdict(item) for item in diagnostics],
             )
             session.add(run)
-            if metrics is not None:
-                session.flush()
-                session.add(
-                    SourceRunMetric(
-                        run_id=run.id,
-                        engine_id=metrics.get("engine_id") or "httpx",
-                        duration_ms=metrics.get("duration_ms"),
-                        connect_ms=metrics.get("connect_ms"),
-                        page_ms=metrics.get("page_ms"),
-                        http_status=metrics.get("http_status"),
-                    )
+            session.flush()
+            session.add(
+                SourceRunMetric(
+                    run_id=run.id,
+                    engine_id=(metrics or {}).get("engine_id") or "httpx",
+                    duration_ms=(metrics or {}).get("duration_ms"),
+                    connect_ms=(metrics or {}).get("connect_ms"),
+                    page_ms=(metrics or {}).get("page_ms"),
+                    http_status=(metrics or {}).get("http_status"),
+                    state_generation=int(state.state_generation or 1),
                 )
+            )
             return IngestReport(
                 "success",
                 baseline,

@@ -288,9 +288,11 @@ await untilShown(
                         ? '本站请求遇到 Cloudflare 验证，本次榜单更新已延后。'
                         : snapshot.error_code === 'http_429'
                           ? '本站请求受限（429），本次榜单更新已延后。'
-                          : snapshot.error_code === 'http_403'
-                            ? '本站来源拒绝访问，本次榜单更新已延后。'
-                            : '正在等待同站请求间隔，稍后自动重试。'
+                          : snapshot.error_code === 'server_retry_after'
+                            ? '本站来源要求稍后再试（Retry-After），本次榜单更新已延后。'
+                            : snapshot.error_code === 'http_403'
+                              ? '本站来源拒绝访问，本次榜单更新已延后。'
+                              : '正在等待同站请求间隔，稍后自动重试。'
                 }}</span>
                 <span>预计 {{ stamp(snapshot.next_attempt_at) }} 后重试。</span>
               </p>

@@ -13,6 +13,7 @@ from seekbell.db.models import (
     AlertDelivery,
     AlertSettings,
     DeliveryAttempt,
+    HotlistRuntimeState,
     HotlistSnapshot,
     NotificationTarget,
     Outbox,
@@ -27,7 +28,7 @@ from seekbell.db.models import (
     Website,
     WebsiteInstallation,
 )
-from seekbell.services.alerts import next_round_seconds, object_active
+from seekbell.services.alerts import CLOSE_REASON_LABELS, next_round_seconds, object_active
 from seekbell.services.backup_schedule import COMPONENT as BACKUP_COMPONENT
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
 from seekbell.services.disk import COMPONENT as DISK_COMPONENT
@@ -42,7 +43,7 @@ from seekbell.services.fault_guide import (
 from seekbell.services.history import read_session
 from seekbell.services.hotlist_settings import configuration
 from seekbell.services.overview_preferences import hotlist_catalog
-from seekbell.services.request_budget import request_state
+from seekbell.services.request_budget import WAIT_REASON_LABELS, request_state_detail
 from seekbell.services.source_probe import next_source_attempt, probe_backoff
 from seekbell.services.stalls import PREFIX as STALL_PREFIX
 from seekbell.services.stalls import stalled
@@ -84,21 +85,36 @@ NO_RECORD = node("no_record", "none", "尚无记录")
 NO_INPUT = node("no_input", "none", "无新输入")
 
 
-def _schedule_node(session, website_id, source, state, enabled, active, at, engine_snap=None):
+def _schedule_node(
+    session, website_id, source, state, enabled, active, at, engine_snap=None, wait_detail=None
+):
     if not enabled:
         return node("paused", "none", "已暂停")
     if not active:
         return node("stopped", "fail", "后台已停止")
     if engine_snap is not None and not engine_snap.available:
         return node("blocked", "fail", "采集引擎不可用", engine_snap.blocked_code)
+    wait = wait_detail if wait_detail is not None else request_state_detail(session, website_id, at)
+    if wait["until"] > at and wait["reason"] in (
+        "server_retry_after",
+        "rate_limit",
+        "site_cooldown",
+        "engine_backoff",
+    ):
+        return node(
+            "limited",
+            "wait",
+            WAIT_REASON_LABELS.get(wait["reason"], "来源受限"),
+            "解除于",
+            wait["until"],
+        )
     if state.last_attempt_at is None:
         return node("first", "wait", "待首次采集")
-    until, code = request_state(session, website_id, at)
-    if code and until > at:
-        return node("limited", "wait", "来源受限", "解除于", until)
     probed = probe_backoff(session.get(SourceProbe, source.id))
     if probed > at:
         return node("limited", "wait", "测试后退避", "解除于", probed)
+    if state.state_reset_at is not None and state.last_attempt_at < state.state_reset_at:
+        return node("verifying", "wait", "待验证")
     return node("scheduled", "ok", "正常")
 
 
@@ -122,7 +138,7 @@ def _round_node(run):
     return node("done", "ok", "完成", " · ".join(parts))
 
 
-def _source_nodes(state, run, enabled, active, engine_snap=None):
+def _source_nodes(state, run, enabled, active, engine_snap=None, *, pending_verify=False):
     if not enabled or not active:
         return DASH, DASH, DASH
     if engine_snap is not None and not engine_snap.available:
@@ -131,6 +147,8 @@ def _source_nodes(state, run, enabled, active, engine_snap=None):
             NO_INPUT,
             NO_INPUT,
         )
+    if pending_verify:
+        return node("verifying", "wait", "待验证"), NO_RECORD, NO_RECORD
     if state.last_attempt_at is None:
         return NO_RECORD, NO_RECORD, NO_RECORD
     if state.failures == 0 and state.last_error_code in ENGINE_CONFIG_BLOCKED_CODES:
@@ -145,6 +163,25 @@ def _source_nodes(state, run, enabled, active, engine_snap=None):
     return failed, NO_INPUT, NO_INPUT
 
 
+def _run_summary(run, metric):
+    if run is None:
+        return None
+    last_engine = metric.engine_id if metric is not None else ENGINE_HTTPX
+    return {
+        "engine_id": last_engine,
+        "engine_label": ENGINE_LABELS.get(last_engine, last_engine),
+        "status": run.status,
+        "code": run.code,
+        "http_status": metric.http_status if metric is not None else None,
+        "duration_ms": metric.duration_ms if metric is not None else None,
+        "connect_ms": metric.connect_ms if metric is not None else None,
+        "page_ms": metric.page_ms if metric is not None else None,
+        "item_count": run.raw_count if run.status == "success" else None,
+        "at": run.at,
+        "state_generation": metric.state_generation if metric is not None else None,
+    }
+
+
 def _sources(session, active, at):
     rows = []
     for website, source, state in session.execute(
@@ -157,16 +194,46 @@ def _sources(session, active, at):
         enabled = website.enabled and source.enabled
         rss_engine_id, _ = website_engine_settings(session, website.id)
         engine_snap = snapshot_engine(session, rss_engine_id)
-        run = session.scalars(
+        current_gen = int(state.state_generation or 1)
+        latest_run = session.scalars(
             select(SourceRun)
             .where(SourceRun.source_id == source.id)
             .order_by(SourceRun.id.desc())
             .limit(1)
         ).first()
-        metric = session.get(SourceRunMetric, run.id) if run is not None else None
-        fetch, parse, latest = _source_nodes(state, run, enabled, active, engine_snap)
+        latest_metric = (
+            session.get(SourceRunMetric, latest_run.id) if latest_run is not None else None
+        )
+        run_in_current_cycle = False
+        if latest_run is not None:
+            if state.state_reset_at is None:
+                run_in_current_cycle = True
+            elif latest_metric is not None and latest_metric.state_generation is not None:
+                run_in_current_cycle = latest_metric.state_generation == current_gen
+            else:
+                run_in_current_cycle = latest_run.at >= state.state_reset_at
+
+        current_run = latest_run if run_in_current_cycle else None
+        current_metric = latest_metric if run_in_current_cycle else None
+        previous_run = None if run_in_current_cycle else latest_run
+        previous_metric = None if run_in_current_cycle else latest_metric
+
+        pending_verify = bool(
+            state.state_reset_at is not None
+            and current_run is None
+            and state.failures == 0
+            and state.last_error_code is None
+        )
+        wait_detail = request_state_detail(session, website.id, at)
+        fetch, parse, latest = _source_nodes(
+            state,
+            current_run,
+            enabled,
+            active,
+            engine_snap,
+            pending_verify=pending_verify,
+        )
         gap = state.last_gap_at
-        last_engine = metric.engine_id if metric is not None else ENGINE_HTTPX
         rows.append(
             {
                 "website_id": website.id,
@@ -176,8 +243,31 @@ def _sources(session, active, at):
                 "engine_id": rss_engine_id,
                 "engine_label": ENGINE_LABELS.get(rss_engine_id, rss_engine_id),
                 "engine_status": engine_snap.blocked_code or "ok",
+                "state_generation": current_gen,
+                "state_reset_at": state.state_reset_at,
+                "state_reset_reason": state.state_reset_reason,
+                "failures": int(state.failures or 0),
+                "pending_verify": pending_verify and enabled and active and engine_snap.available,
+                "wait": {
+                    "reason": wait_detail["reason"],
+                    "label": WAIT_REASON_LABELS.get(wait_detail["reason"]),
+                    "code": wait_detail["code"],
+                    "until": wait_detail["until"] if wait_detail["until"] > at else None,
+                    "site_limit_until": wait_detail["site_limit_until"] or None,
+                    "site_limit_reason": wait_detail["site_limit_reason"],
+                    "site_limit_label": WAIT_REASON_LABELS.get(wait_detail["site_limit_reason"]),
+                    "site_limit_code": wait_detail["site_limit_code"],
+                },
                 "schedule": _schedule_node(
-                    session, website.id, source, state, enabled, active, at, engine_snap
+                    session,
+                    website.id,
+                    source,
+                    state,
+                    enabled,
+                    active,
+                    at,
+                    engine_snap,
+                    wait_detail=wait_detail,
                 ),
                 "fetch": fetch,
                 "parse": parse,
@@ -189,22 +279,8 @@ def _sources(session, active, at):
                     else None
                 ),
                 "gap_at": gap if gap is not None and at - gap <= GAP_WINDOW_SECONDS else None,
-                "last_run": (
-                    {
-                        "engine_id": last_engine,
-                        "engine_label": ENGINE_LABELS.get(last_engine, last_engine),
-                        "status": run.status,
-                        "code": run.code,
-                        "http_status": metric.http_status if metric is not None else None,
-                        "duration_ms": metric.duration_ms if metric is not None else None,
-                        "connect_ms": metric.connect_ms if metric is not None else None,
-                        "page_ms": metric.page_ms if metric is not None else None,
-                        "item_count": run.raw_count if run.status == "success" else None,
-                        "at": run.at,
-                    }
-                    if run is not None
-                    else None
-                ),
+                "last_run": _run_summary(current_run, current_metric),
+                "previous_run": _run_summary(previous_run, previous_metric),
             }
         )
     return rows
@@ -286,13 +362,26 @@ def _targets(session, at):
     return rows
 
 
-def _hotlist_node(period_id, memory, fetched, interval, viewing, source, at, *, engine_snap=None):
+def _hotlist_node(
+    period_id,
+    memory,
+    fetched,
+    interval,
+    viewing,
+    source,
+    at,
+    *,
+    engine_snap=None,
+    pending_verify=False,
+):
     if engine_snap is not None and not engine_snap.available:
         code = engine_snap.blocked_code or "engine_unavailable"
         if fetched is None:
             return node("failed", "fail", "引擎不可用，暂无数据", code)
         return node("stale", "warn", "引擎不可用，旧数据仍可看", code, fetched)
     if memory is None:
+        if pending_verify:
+            return node("verifying", "wait", "待验证", None, fetched)
         return node("no_record", "none", "本次启动后尚无记录")
     blocked_code = memory.get("config_blocked_code")
     if blocked_code:
@@ -306,12 +395,23 @@ def _hotlist_node(period_id, memory, fetched, interval, viewing, source, at, *, 
         return node("stale", "warn", "引擎不可用，旧数据仍可看", code, fetched)
     if memory["refreshing"]:
         return node("refreshing", "ok", "刷新中", None, fetched)
+    if pending_verify or memory.get("pending_verify"):
+        return node("verifying", "wait", "待验证", None, fetched)
     if code == "collection_priority":
         return node("waiting", "wait", "采集优先", "下次", memory["next_attempt_at"])
     if code == "browser_busy":
         return node("waiting", "wait", "浏览器繁忙", "下次", memory["next_attempt_at"])
     if memory["deferred"] or code in ("source_busy", "source_cooldown"):
-        return node("waiting", "wait", "共享退避", "下次", memory["next_attempt_at"])
+        wait_label = (
+            WAIT_REASON_LABELS["server_retry_after"]
+            if code == "server_retry_after"
+            else WAIT_REASON_LABELS["rate_limit"]
+            if code == "http_429"
+            else WAIT_REASON_LABELS["site_cooldown"]
+            if code in ("access_challenge", "http_403")
+            else "共享退避"
+        )
+        return node("waiting", "wait", wait_label, "下次", memory["next_attempt_at"])
     if memory["failures"] and code:
         if fetched is None:
             return node("failed", "fail", "刷新失败，暂无数据", code)
@@ -331,6 +431,7 @@ def _hotlists(session, engine, observed, at):
         (row.website_id, row.provider_id, row.period): row
         for row in session.scalars(select(HotlistSnapshot))
     }
+    runtime_states = {row.website_id: row for row in session.scalars(select(HotlistRuntimeState))}
     sites = []
     for installation, website in session.execute(
         select(WebsiteInstallation, Website)
@@ -343,12 +444,33 @@ def _hotlists(session, engine, observed, at):
         policy = configuration(website.id, installation.hotlist_settings)
         hotlist_engine_id, effective_engine_id = resolve_hotlist_engine(session, website.id)
         engine_snap = snapshot_engine(session, effective_engine_id)
+        rt = runtime_states.get(website.id)
+        rt_gen = int(rt.state_generation or 1) if rt is not None else 1
+        rt_reset_at = rt.state_reset_at if rt is not None else None
+        rt_reset_reason = rt.state_reset_reason if rt is not None else None
+        wait_detail = request_state_detail(session, website.id, at, auxiliary=True)
         lists = []
         for period in policy["periods"]:
             key = website.id, source.provider_id, period["id"]
-            memory = observed["lists"].get(key)
             snap_row = snapshots.get(key)
             fetched_at = snap_row.fetched_at if snap_row is not None else None
+            raw_memory = observed["lists"].get(key)
+            # If persisted generation moved ahead of in-memory state, treat old memory as reset.
+            if raw_memory is not None and int(raw_memory.get("state_generation", 1)) < rt_gen:
+                memory = None
+                pending_verify = bool(
+                    fetched_at is None or (rt_reset_at and fetched_at < rt_reset_at)
+                )
+            else:
+                memory = raw_memory
+                pending_verify = bool(
+                    (
+                        memory is None
+                        and rt_reset_at is not None
+                        and (fetched_at is None or fetched_at < rt_reset_at)
+                    )
+                    or (memory is not None and memory.get("pending_verify"))
+                )
             last_engine = memory.get("last_engine_id") if memory else None
             snapshot_engine_id = (
                 (snap_row.engine_id or ENGINE_HTTPX) if snap_row is not None else None
@@ -383,6 +505,8 @@ def _hotlists(session, engine, observed, at):
                         if snapshot_engine_id
                         else None
                     ),
+                    "failures": int(memory.get("failures", 0)) if memory else 0,
+                    "pending_verify": pending_verify and engine_snap.available,
                     "http_status": memory.get("http_status") if memory else None,
                     "duration_ms": memory.get("duration_ms") if memory else None,
                     "connect_ms": memory.get("connect_ms") if memory else None,
@@ -411,6 +535,7 @@ def _hotlists(session, engine, observed, at):
                         source,
                         at,
                         engine_snap=engine_snap,
+                        pending_verify=pending_verify,
                     ),
                 }
             )
@@ -422,6 +547,19 @@ def _hotlists(session, engine, observed, at):
                 "effective_engine_id": effective_engine_id,
                 "engine_label": ENGINE_LABELS.get(effective_engine_id, effective_engine_id),
                 "engine_status": engine_snap.blocked_code or "ok",
+                "state_generation": rt_gen,
+                "state_reset_at": rt_reset_at,
+                "state_reset_reason": rt_reset_reason,
+                "wait": {
+                    "reason": wait_detail["reason"],
+                    "label": WAIT_REASON_LABELS.get(wait_detail["reason"]),
+                    "code": wait_detail["code"],
+                    "until": wait_detail["until"] if wait_detail["until"] > at else None,
+                    "site_limit_until": wait_detail["site_limit_until"] or None,
+                    "site_limit_reason": wait_detail["site_limit_reason"],
+                    "site_limit_label": WAIT_REASON_LABELS.get(wait_detail["site_limit_reason"]),
+                    "site_limit_code": wait_detail["site_limit_code"],
+                },
                 "lists": lists,
             }
         )
@@ -667,9 +805,9 @@ def status(engine, observed, hotlists, *, at):
         }
 
 
-def _problem_state(session, fault, recovery, kind, key):
-    if recovery is not None:
-        return "recovered"
+def _problem_state(session, fault, terminal, kind, key):
+    if terminal is not None:
+        return "archived" if terminal.phase == "closed" else "recovered"
     state = session.get(SystemState, fault.component)
     if state is None or not state.fault or state.generation != fault.generation:
         return "recovered"
@@ -677,11 +815,11 @@ def _problem_state(session, fault, recovery, kind, key):
 
 
 def _recovery_of(fault_alias):
-    recovery = aliased(SystemEvent)
-    return recovery, and_(
-        recovery.component == fault_alias.component,
-        recovery.generation == fault_alias.generation,
-        recovery.phase == "recovery",
+    terminal = aliased(SystemEvent)
+    return terminal, and_(
+        terminal.component == fault_alias.component,
+        terminal.generation == fault_alias.generation,
+        terminal.phase.in_(("recovery", "closed")),
     )
 
 
@@ -696,7 +834,14 @@ def problem_history(engine, *, at, kind="", days=7, show_short=False, page=1, pa
     ]
     if not show_short:
         short = func.max(SHORT_PROBLEM_SECONDS, next_round_seconds(fault.component))
-        conditions.append(or_(recovery.id.is_(None), recovery.at - fault.at >= short))
+        # Explicitly archived faults are never counted as auto-recovered brief blips.
+        conditions.append(
+            or_(
+                recovery.id.is_(None),
+                recovery.phase == "closed",
+                recovery.at - fault.at >= short,
+            )
+        )
     with read_session(engine) as session:
         total = session.scalar(
             select(func.count()).select_from(fault).outerjoin(recovery, joined).where(*conditions)
@@ -721,6 +866,7 @@ def problem_history(engine, *, at, kind="", days=7, show_short=False, page=1, pa
         items = []
         for event, ended in rows:
             item_kind, _, key = event.component.partition(":")
+            close_reason = ended.code if ended is not None and ended.phase == "closed" else None
             items.append(
                 {
                     "id": event.id,
@@ -729,6 +875,10 @@ def problem_history(engine, *, at, kind="", days=7, show_short=False, page=1, pa
                     "code": event.code,
                     "summary": guide_for(item_kind, event.code).summary,
                     "status": _problem_state(session, event, ended, item_kind, key),
+                    "close_reason": close_reason,
+                    "close_reason_label": CLOSE_REASON_LABELS.get(close_reason)
+                    if close_reason
+                    else None,
                     "started_at": event.at,
                     "ended_at": ended.at if ended is not None else None,
                     "alerts": results[event.id],
@@ -841,20 +991,23 @@ def problem_detail(engine, key, crashes, *, at):
         if fault is None or fault.phase != "fault":
             raise MissingProblem("问题不存在或已清理。")
         kind, _, object_key = fault.component.partition(":")
-        recovery = session.scalar(
+        terminal = session.scalar(
             select(SystemEvent).where(
                 SystemEvent.component == fault.component,
                 SystemEvent.generation == fault.generation,
-                SystemEvent.phase == "recovery",
+                SystemEvent.phase.in_(("recovery", "closed")),
             )
         )
-        state = _problem_state(session, fault, recovery, kind, object_key)
+        state = _problem_state(session, fault, terminal, kind, object_key)
         current = session.get(SystemState, fault.component)
         code = current.code if state == "ongoing" and current is not None else fault.code
         guide = guide_for(kind, code)
-        end = recovery.at if recovery is not None else at
+        end = terminal.at if terminal is not None else at
         handling = (
             _handling(session, kind, object_key, guide, fault.at, at) if state == "ongoing" else {}
+        )
+        close_reason = (
+            terminal.code if terminal is not None and terminal.phase == "closed" else None
         )
         failures = None
         if kind == "source":
@@ -873,13 +1026,15 @@ def problem_detail(engine, key, crashes, *, at):
             "kind": kind,
             "label": fault.label,
             "status": state,
+            "close_reason": close_reason,
+            "close_reason_label": CLOSE_REASON_LABELS.get(close_reason) if close_reason else None,
             "handling": handling.get("status"),
             "hint": handling.get("hint"),
             "next_attempt_at": handling.get("next_attempt_at"),
             "first_code": fault.code,
             "code": code,
             "started_at": fault.at,
-            "ended_at": recovery.at if recovery is not None else None,
+            "ended_at": terminal.at if terminal is not None else None,
             "failures": failures,
             "guide": guide_view(guide),
             "recent": _recent(session, kind, object_key, end),

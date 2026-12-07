@@ -49,17 +49,20 @@ def test_automatic_failures_do_not_claim_or_extend_manual_quota(core):
             assert error.value.retry_after == 1 and "60" not in str(error.value)
             now[0] = 2002
             assert (await check(runner))["status"] == "success"
-            now[0] = 2050
+            with Session(core.engine) as session:
+                assert session.get(WebsiteRequestState, "linuxdo").next_manual_at == 2004
+            now[0] = 2003
             budget.failed(SourceFailure("http_503"), now[0])
             with Session(core.engine) as session:
-                assert session.get(WebsiteRequestState, "linuxdo").next_manual_at == 2062
-            with pytest.raises(ProbeConflict):
+                assert session.get(WebsiteRequestState, "linuxdo").next_manual_at == 2004
+            with pytest.raises(ProbeConflict) as err2:
                 await check(runner)
-            now[0] = 2062
+            assert err2.value.retry_after == 1
+            now[0] = 2004
             assert (await check(runner))["status"] == "success"
 
     asyncio.run(exercise())
-    assert calls == [2002, 2062]
+    assert calls == [2002, 2004]
 
 
 def test_busy_manual_check_can_retry_after_short_gap_without_a_one_minute_penalty(core):

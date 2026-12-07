@@ -24,6 +24,8 @@ export interface InstalledWebsite {
   engine_id: EngineId
   engine_available: boolean
   engine_status: string
+  failures?: number
+  pending_verify?: boolean
   health: 'pending' | 'healthy' | 'error'
   lastSuccess: string
   lastTest: string
@@ -55,7 +57,7 @@ export const websiteCatalog: WebsiteDefinition[] = [
     limits:
       '仅覆盖公开 RSS 提供的主题，不包含权限帖子或回帖。作者为显示名，暂不支持精确用户名筛选；来源可能拒绝访问。',
     defaultInterval: 60,
-    minimumInterval: 60,
+    minimumInterval: 10,
     authorFilter: false,
   },
 ]

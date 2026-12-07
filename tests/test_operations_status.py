@@ -345,8 +345,9 @@ def test_hotlist_node_keeps_failure_apart_from_old_data(state, fetched, viewing,
 
 
 def test_overdue_staggered_list_is_normal_not_a_fault():
+    # LINUX DO weekly hotlist no longer imposes a 60s stagger delay; overdue weekly renders ok.
     result = _hotlist_node("weekly", memory(), AT - 5000, 600, True, source_plan(), AT)
-    assert result["label"] == "正常错开" and result["tone"] == "wait"
+    assert result["label"] == "正常" and result["tone"] == "ok"
 
 
 def test_problem_history_pairs_recovery_and_hides_short_problems(core):

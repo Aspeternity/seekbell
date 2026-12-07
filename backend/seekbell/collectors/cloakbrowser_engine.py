@@ -32,6 +32,7 @@ from seekbell.collectors.base import (
     is_rss_content_type,
     looks_like_challenge_html,
     looks_like_html,
+    strip_utf8_bom,
     unwrap_browser_document,
     validate_engine_config,
 )
@@ -42,11 +43,15 @@ logger = logging.getLogger(__name__)
 
 MAX_DISCOVERY_BYTES = 64 * 1024
 DEFAULT_QUEUE_WAIT = 2.0
-ALLOWED_SUBRESOURCE_TYPES = frozenset({"document", "stylesheet", "script", "xhr", "fetch"})
-CHALLENGE_SUBRESOURCE_HOSTS = frozenset({"challenges.cloudflare.com"})
+MAX_CLIENT_NAV_HOPS = 12
+LIFECYCLE_POLL_INTERVAL = 0.25
+_META_REFRESH_RE = re.compile(rb'<meta\b[^>]*http-equiv\s*=\s*["\']?refresh["\']?', re.IGNORECASE)
+_CLIENT_NAV_SCRIPT_RE = re.compile(
+    rb"(?:window|document|top|self)?\.?location(?:\.href|\.replace|\.assign)?\s*[=(]",
+    re.IGNORECASE,
+)
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 NUMERIC_HOST_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|[0-9]+)$", re.IGNORECASE)
-MULTI_PART_TLDS = frozenset({"eu.org", "co.uk", "org.uk", "com.cn", "net.cn", "org.cn"})
 LICENSE_LIMIT_MARKERS = (
     "session limit",
     "concurrent",
@@ -60,17 +65,6 @@ LICENSE_LIMIT_MARKERS = (
 
 def _remaining(deadline: float) -> float:
     return deadline - time.monotonic()
-
-
-def _base_domain(hostname: str) -> str:
-    host = hostname.strip().lower().rstrip(".")
-    parts = host.split(".")
-    if len(parts) <= 2:
-        return host
-    tail2 = ".".join(parts[-2:])
-    if tail2 in MULTI_PART_TLDS and len(parts) >= 3:
-        return ".".join(parts[-3:])
-    return tail2
 
 
 def _parse_ip_address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -543,7 +537,15 @@ class CloakBrowserEngine(CollectionEngine):
         except Exception as error:
             raise self._classify_browser_error(error, phase="connect", started=started) from None
 
-    def _route_allowed(self, target_url: str, req_url: str, *, is_nav: bool, res_type: str) -> bool:
+    def _route_allowed(
+        self,
+        target_url: str,
+        req_url: str,
+        *,
+        is_nav: bool,
+        res_type: str,
+        is_main_frame: bool = True,
+    ) -> bool:
         target = urlsplit(target_url)
         current = urlsplit(req_url)
         if not self._allow_local_targets and current.scheme != "https":
@@ -556,7 +558,7 @@ class CloakBrowserEngine(CollectionEngine):
         current_host = current.hostname.lower().rstrip(".")
         target_port = target.port or (443 if target.scheme == "https" else 80)
         current_port = current.port or (443 if current.scheme == "https" else 80)
-        if is_nav:
+        if is_nav and is_main_frame:
             if not self._allow_local_targets and _is_private_or_local_host(current_host):
                 return False
             return (
@@ -564,22 +566,20 @@ class CloakBrowserEngine(CollectionEngine):
                 and current_host == target_host
                 and current_port == target_port
             )
-        if res_type not in ALLOWED_SUBRESOURCE_TYPES:
-            return False
         if (
             self._allow_local_targets
             and current_host == target_host
             and current_port == target_port
         ):
             return True
-        if _is_private_or_local_host(current_host):
-            return False
-        if current_host in CHALLENGE_SUBRESOURCE_HOSTS and current_port == 443:
-            return True
-        if _is_private_or_local_host(target_host):
-            return False
-        base = _base_domain(target_host)
-        return current_host in (target_host, base) or current_host.endswith("." + base)
+        # Allow normal public browser subresources and subframes while strictly blocking
+        # private, loopback, link-local, metadata, and internal hosts (SSRF boundary).
+        return not _is_private_or_local_host(current_host)
+
+    @staticmethod
+    def _has_client_redirect_cue(body: bytes) -> bool:
+        sample = body[:65536]
+        return bool(_META_REFRESH_RE.search(sample) or _CLIENT_NAV_SCRIPT_RE.search(sample))
 
     async def fetch(self, request: FetchRequest, config: Mapping | None) -> FetchResult:
         started = time.monotonic()
@@ -621,19 +621,51 @@ class CloakBrowserEngine(CollectionEngine):
             connect_ms = max(0, int((time.monotonic() - connect_started) * 1000))
 
             page_started = time.monotonic()
+            nav_responses: list[object] = []
+            nav_response_event = asyncio.Event()
+            # Best-effort early abort on redirect/oversize via CDP Network events & buffer caps;
+            # authoritative size enforcement also runs after response.body().
+            oversize = asyncio.Event()
+            unsafe_redirect = asyncio.Event()
+            doc_request_id: list[str | None] = [None]
+            received_bytes = [0]
+            main_frame_id: str | None = None
             try:
-                context = await browser.new_context(
-                    ignore_https_errors=False,
-                    service_workers="block",
-                )
+                # Preserve the external browser's native window/viewport configuration instead of
+                # forcing Playwright's synthetic 1280x720 viewport override.
+                try:
+                    context = await browser.new_context(
+                        ignore_https_errors=False,
+                        no_viewport=True,
+                    )
+                except TypeError:
+                    context = await browser.new_context(
+                        ignore_https_errors=False,
+                    )
+
+                def _is_main_frame_request(req) -> bool:
+                    main_frame = getattr(page, "main_frame", None) if page is not None else None
+                    if main_frame is None:
+                        return True
+                    try:
+                        req_frame = req.frame
+                    except Exception:
+                        # Playwright raises when a popup's initial navigation arrives before
+                        # its Frame object is created; treat conservatively as main navigation.
+                        return True
+                    if req_frame is None:
+                        return True
+                    return req_frame == main_frame
 
                 async def handle_route(route):
                     req = route.request
+                    is_main = _is_main_frame_request(req)
                     allowed = self._route_allowed(
                         request.url,
                         req.url,
                         is_nav=req.is_navigation_request(),
                         res_type=req.resource_type,
+                        is_main_frame=is_main,
                     )
                     with suppress(Exception):
                         if allowed:
@@ -668,10 +700,23 @@ class CloakBrowserEngine(CollectionEngine):
                     popup_tasks.add(t)
                     t.add_done_callback(popup_tasks.discard)
 
+                def _on_page_response(resp):
+                    req = getattr(resp, "request", None)
+                    if req is None:
+                        return
+                    is_nav = getattr(req, "is_navigation_request", None)
+                    if callable(is_nav) and not is_nav():
+                        return
+                    if not _is_main_frame_request(req):
+                        return
+                    nav_responses.append(resp)
+                    nav_response_event.set()
+
                 if hasattr(context, "on"):
                     context.on("page", _close_extra_page)
                 if hasattr(page, "on"):
                     page.on("popup", _close_extra_page)
+                    page.on("response", _on_page_response)
                 for existing in list(getattr(context, "pages", ()) or ()):
                     if existing is not page:
                         _close_extra_page(existing)
@@ -688,13 +733,6 @@ class CloakBrowserEngine(CollectionEngine):
                     page_started=page_started,
                 ) from None
 
-            # Best-effort early abort on redirect/oversize via CDP Network events & buffer caps;
-            # authoritative size enforcement also runs after response.body().
-            oversize = asyncio.Event()
-            unsafe_redirect = asyncio.Event()
-            doc_request_id: list[str | None] = [None]
-            received_bytes = [0]
-
             if hasattr(context, "new_cdp_session"):
                 try:
                     cdp = await context.new_cdp_session(page)
@@ -710,6 +748,12 @@ class CloakBrowserEngine(CollectionEngine):
                         )
                     except TypeError:
                         await cdp.send("Network.enable")
+                    with suppress(Exception):
+                        tree = await cdp.send("Page.getFrameTree")
+                        if isinstance(tree, Mapping):
+                            fid = (tree.get("frameTree") or {}).get("frame", {}).get("id")
+                            if isinstance(fid, str) and fid:
+                                main_frame_id = fid
                     with suppress(TypeError):
                         await cdp.send(
                             "Fetch.enable",
@@ -735,10 +779,17 @@ class CloakBrowserEngine(CollectionEngine):
                         page_started=page_started,
                     ) from None
 
+                def _is_main_cdp_frame(params) -> bool:
+                    if main_frame_id is None:
+                        return True
+                    fid = params.get("frameId")
+                    return fid is None or fid == main_frame_id
+
                 def on_fetch_paused(params):
                     req_id = params.get("requestId")
                     if not req_id:
                         return
+                    is_main = _is_main_cdp_frame(params)
                     status_code = int(params.get("responseStatusCode") or 0)
                     resp_headers = {
                         str(h.get("name", "")).lower(): str(h.get("value", ""))
@@ -752,11 +803,16 @@ class CloakBrowserEngine(CollectionEngine):
                             origin_url = (params.get("request") or {}).get("url") or request.url
                             next_url = urljoin(origin_url, location)
                             if not self._route_allowed(
-                                request.url, next_url, is_nav=True, res_type="document"
+                                request.url,
+                                next_url,
+                                is_nav=True,
+                                res_type="document",
+                                is_main_frame=is_main,
                             ):
-                                unsafe_redirect.set()
+                                if is_main:
+                                    unsafe_redirect.set()
                                 fail_reason = "BlockedByClient"
-                    if fail_reason is None and "content-length" in resp_headers:
+                    if fail_reason is None and is_main and "content-length" in resp_headers:
                         try:
                             if int(resp_headers["content-length"]) > request.max_bytes:
                                 oversize.set()
@@ -779,28 +835,46 @@ class CloakBrowserEngine(CollectionEngine):
                     t.add_done_callback(popup_tasks.discard)
 
                 def on_request_will_be_sent(params):
-                    if params.get("type") != "Document":
+                    if params.get("type") != "Document" or not _is_main_cdp_frame(params):
                         return
                     req_id = params.get("requestId")
+                    target_hop = (params.get("request") or {}).get("url") or ""
                     if params.get("redirectResponse"):
-                        target_hop = (params.get("request") or {}).get("url") or ""
                         if not self._route_allowed(
-                            request.url, target_hop, is_nav=True, res_type="document"
+                            request.url,
+                            target_hop,
+                            is_nav=True,
+                            res_type="document",
+                            is_main_frame=True,
                         ):
                             unsafe_redirect.set()
                         if doc_request_id[0] is None or req_id == doc_request_id[0]:
                             doc_request_id[0] = req_id
                             received_bytes[0] = 0
-                    elif doc_request_id[0] is None:
-                        doc_request_id[0] = req_id
+                    else:
+                        if target_hop and not self._route_allowed(
+                            request.url,
+                            target_hop,
+                            is_nav=True,
+                            res_type="document",
+                            is_main_frame=True,
+                        ):
+                            unsafe_redirect.set()
+                        if doc_request_id[0] != req_id:
+                            doc_request_id[0] = req_id
+                            received_bytes[0] = 0
 
                 def on_response_received(params):
+                    if not _is_main_cdp_frame(params):
+                        return
                     req_id = params.get("requestId")
                     if params.get("type") != "Document" and (
                         doc_request_id[0] is None or req_id != doc_request_id[0]
                     ):
                         return
-                    doc_request_id[0] = req_id
+                    if doc_request_id[0] != req_id:
+                        doc_request_id[0] = req_id
+                        received_bytes[0] = 0
                     headers = params.get("response", {}).get("headers") or {}
                     for key, value in headers.items():
                         if str(key).lower() == "content-length":
@@ -934,151 +1008,223 @@ class CloakBrowserEngine(CollectionEngine):
                     page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                 )
 
-            # Check both final URL and any recorded redirect hops.
-            hop = getattr(getattr(response, "request", None), "redirected_from", None)
-            while hop is not None:
-                hop_url = getattr(hop, "url", "")
-                if hop_url and not self._route_allowed(
-                    request.url, hop_url, is_nav=True, res_type="document"
+            async def _read_checked_response(target_resp):
+                # Check both final URL and any recorded redirect hops.
+                hop_req = getattr(getattr(target_resp, "request", None), "redirected_from", None)
+                while hop_req is not None:
+                    hop_url = getattr(hop_req, "url", "")
+                    if hop_url and not self._route_allowed(
+                        request.url,
+                        hop_url,
+                        is_nav=True,
+                        res_type="document",
+                        is_main_frame=True,
+                    ):
+                        raise SourceFailure(
+                            "http_302",
+                            engine=self.id,
+                            http_status=int(getattr(target_resp, "status", 302)),
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        )
+                    hop_req = getattr(hop_req, "redirected_from", None)
+
+                final_url = getattr(target_resp, "url", request.url) or request.url
+                if unsafe_redirect.is_set() or not self._route_allowed(
+                    request.url,
+                    final_url,
+                    is_nav=True,
+                    res_type="document",
+                    is_main_frame=True,
                 ):
                     raise SourceFailure(
                         "http_302",
                         engine=self.id,
-                        http_status=int(getattr(response, "status", 302)),
+                        http_status=int(getattr(target_resp, "status", 302)),
                         duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                         connect_ms=connect_ms,
                         page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
                     )
-                hop = getattr(hop, "redirected_from", None)
 
-            final_url = getattr(response, "url", request.url) or request.url
-            if unsafe_redirect.is_set() or not self._route_allowed(
-                request.url, final_url, is_nav=True, res_type="document"
-            ):
-                raise SourceFailure(
-                    "http_302",
-                    engine=self.id,
-                    http_status=int(getattr(response, "status", 302)),
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                    connect_ms=connect_ms,
-                    page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
-                )
-
-            try:
-                raw_headers = (
-                    await asyncio.wait_for(
-                        response.all_headers(), timeout=max(0.2, _remaining(deadline))
+                try:
+                    raw_headers = (
+                        await asyncio.wait_for(
+                            target_resp.all_headers(), timeout=max(0.2, _remaining(deadline))
+                        )
+                        if hasattr(target_resp, "all_headers")
+                        else (target_resp.headers or {})
                     )
-                    if hasattr(response, "all_headers")
-                    else (response.headers or {})
-                )
-            except SourceFailure:
-                raise
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                raise self._classify_browser_error(
-                    error,
-                    phase="page",
-                    started=started,
-                    connect_ms=connect_ms,
-                    page_started=page_started,
-                ) from None
+                except SourceFailure:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    raise self._classify_browser_error(
+                        error,
+                        phase="page",
+                        started=started,
+                        connect_ms=connect_ms,
+                        page_started=page_started,
+                    ) from None
 
-            headers = extract_headers(raw_headers)
-            status = int(response.status)
-            retry_after = retry_after_seconds(headers.get("retry-after"), self.clock())
-            page_ms = max(0, int((time.monotonic() - page_started) * 1000))
-            total_ms = max(0, int((time.monotonic() - started) * 1000))
+                headers = extract_headers(raw_headers)
+                status = int(target_resp.status)
+                cur_page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                cur_total_ms = max(0, int((time.monotonic() - started) * 1000))
+                content_type = headers.get("content-type")
 
-            if headers.get("cf-mitigated", "").lower() == "challenge":
-                raise SourceFailure(
-                    "access_challenge",
-                    retry_after=retry_after,
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=total_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-            if status != 200:
-                raise SourceFailure(
-                    f"http_{status}",
-                    retry_after=retry_after,
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=total_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-            try:
-                declared = int(headers.get("content-length", "0"))
-            except ValueError:
-                declared = 0
-            if (
-                declared > request.max_bytes
-                or oversize.is_set()
-                or received_bytes[0] > request.max_bytes
-            ):
-                raise SourceFailure(
-                    "response_too_large",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=total_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-
-            left = _remaining(deadline)
-            if left <= 0:
-                raise SourceFailure(
-                    "page_load_timeout",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=max(0, int((time.monotonic() - started) * 1000)),
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-            # Race response.body() against ongoing CDP oversize events so late/chunked
-            # DataReceived frames abort body reading instead of waiting for unbounded buffering.
-            body_task = asyncio.create_task(response.body())
-            oversize_body_task = asyncio.create_task(oversize.wait())
-            body_tasks = (body_task, oversize_body_task)
-            try:
-                done, _ = await asyncio.wait(
-                    set(body_tasks),
-                    timeout=max(0.2, left),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                try:
+                    declared = int(headers.get("content-length", "0"))
+                except ValueError:
+                    declared = 0
+                if (
+                    declared > request.max_bytes
+                    or oversize.is_set()
+                    or received_bytes[0] > request.max_bytes
+                ):
                     raise SourceFailure(
                         "response_too_large",
                         engine=self.id,
                         http_status=status,
-                        duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                        duration_ms=cur_total_ms,
                         connect_ms=connect_ms,
-                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        page_ms=cur_page_ms,
                     )
-                if body_task not in done:
+
+                # Non-200 responses with an explicit non-HTML media type cannot transition through
+                # a browser HTML lifecycle; skip body buffering and classify the HTTP error.
+                if status != 200 and content_type and "html" not in content_type.lower():
+                    return status, headers, b""
+
+                rem = _remaining(deadline)
+                if rem <= 0:
                     raise SourceFailure(
                         "page_load_timeout",
                         engine=self.id,
                         http_status=status,
                         duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                         connect_ms=connect_ms,
-                        page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        page_ms=cur_page_ms,
                     )
-                body = body_task.result()
-            except SourceFailure:
-                raise
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                if (
-                    oversize.is_set()
-                    or received_bytes[0] > request.max_bytes
-                    or "evicted" in str(error).lower()
-                ):
+                # Race response.body() against ongoing CDP oversize events so late/chunked
+                # DataReceived frames abort body reading instead of waiting for unbounded buffering.
+                body_task = asyncio.create_task(target_resp.body())
+                oversize_body_task = asyncio.create_task(oversize.wait())
+                body_tasks = (body_task, oversize_body_task)
+                try:
+                    done, _ = await asyncio.wait(
+                        set(body_tasks),
+                        timeout=max(0.2, rem),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                        raise SourceFailure(
+                            "response_too_large",
+                            engine=self.id,
+                            http_status=status,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        )
+                    if body_task not in done:
+                        raise SourceFailure(
+                            "page_load_timeout",
+                            engine=self.id,
+                            http_status=status,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        )
+                    body = body_task.result()
+                except SourceFailure:
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    if unsafe_redirect.is_set():
+                        raise SourceFailure(
+                            "http_302",
+                            engine=self.id,
+                            http_status=status,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        ) from None
+                    if (
+                        oversize.is_set()
+                        or received_bytes[0] > request.max_bytes
+                        or "evicted" in str(error).lower()
+                    ):
+                        raise SourceFailure(
+                            "response_too_large",
+                            engine=self.id,
+                            http_status=status,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        ) from None
+                    # Fast <meta refresh content="0"> or inline JS location.replace() can supersede
+                    # the initial response before response.body() completes; hand off to the new
+                    # main-frame navigation response if one is arriving.
+                    err_lower = str(error).lower()
+                    if any(
+                        token in err_lower
+                        for token in ("no resource with given identifier", "navigat", "provisional")
+                    ):
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return None, None, candidate
+                        nav_response_event.clear()
+                        wait_slice = min(1.0, max(0.05, _remaining(deadline)))
+                        nav_t = asyncio.create_task(nav_response_event.wait())
+                        ov_t = asyncio.create_task(oversize.wait())
+                        rd_t = asyncio.create_task(unsafe_redirect.wait())
+                        sup_group = (nav_t, ov_t, rd_t)
+                        try:
+                            await asyncio.wait(
+                                set(sup_group),
+                                timeout=wait_slice,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            if await _reap_tasks(sup_group, min(1.0, self._cleanup_grace)):
+                                raise asyncio.CancelledError
+                        if unsafe_redirect.is_set():
+                            raise SourceFailure(
+                                "http_302",
+                                engine=self.id,
+                                http_status=status,
+                                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                                connect_ms=connect_ms,
+                                page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                            ) from None
+                        if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                            raise SourceFailure(
+                                "response_too_large",
+                                engine=self.id,
+                                http_status=status,
+                                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                                connect_ms=connect_ms,
+                                page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                            ) from None
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return None, None, candidate
+                    if status != 200:
+                        return status, headers, b""
+                    raise self._classify_browser_error(
+                        error,
+                        phase="page",
+                        started=started,
+                        connect_ms=connect_ms,
+                        page_started=page_started,
+                    ) from None
+                finally:
+                    if await _reap_tasks(body_tasks, min(1.0, self._cleanup_grace)):
+                        raise asyncio.CancelledError
+
+                if len(body) > request.max_bytes:
                     raise SourceFailure(
                         "response_too_large",
                         engine=self.id,
@@ -1086,49 +1232,282 @@ class CloakBrowserEngine(CollectionEngine):
                         duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                         connect_ms=connect_ms,
                         page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
-                    ) from None
-                raise self._classify_browser_error(
-                    error,
-                    phase="page",
-                    started=started,
-                    connect_ms=connect_ms,
-                    page_started=page_started,
-                ) from None
-            finally:
-                if await _reap_tasks(body_tasks, min(1.0, self._cleanup_grace)):
-                    raise asyncio.CancelledError
+                    )
+                return status, headers, body
 
-            page_ms = max(0, int((time.monotonic() - page_started) * 1000))
-            total_ms = max(0, int((time.monotonic() - started) * 1000))
-            if len(body) > request.max_bytes:
-                raise SourceFailure(
-                    "response_too_large",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=total_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
+            seen_response_ids: set[int] = {id(response)}
+
+            def _next_unseen_response():
+                for candidate in reversed(nav_responses):
+                    if id(candidate) not in seen_response_ids:
+                        return candidate
+                return None
+
+            async def _read_dom_snapshot(status_code: int) -> tuple[bytes | None, bytes | None]:
+                if not hasattr(page, "content") or _remaining(deadline) <= 0.05:
+                    return None, None
+                dom_html = None
+                with suppress(Exception):
+                    dom_html = await asyncio.wait_for(
+                        page.content(),
+                        timeout=min(2.0, max(0.05, _remaining(deadline))),
+                    )
+                if not isinstance(dom_html, str) or not dom_html:
+                    return None, None
+                dom_bytes = dom_html.encode("utf-8", errors="ignore")
+                if status_code == 200:
+                    unwrapped = unwrap_browser_document(dom_html, request.expected_format)
+                    if unwrapped is not None:
+                        if len(unwrapped) > request.max_bytes:
+                            raise SourceFailure(
+                                "response_too_large",
+                                engine=self.id,
+                                http_status=status_code,
+                                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                                connect_ms=connect_ms,
+                                page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                            )
+                        return unwrapped, dom_bytes
+                return None, dom_bytes
+
+            async def _await_dynamic_settle(
+                body_bytes: bytes, *, status_code: int, cf_mitigated: bool
+            ) -> tuple[object | None, bytes | None, bytes | None]:
+                """Let the browser finish normal load, redirects, and DOM within fetch_timeout."""
+                nav_response_event.clear()
+                candidate = _next_unseen_response()
+                if candidate is not None:
+                    return candidate, None, None
+
+                has_redirect_cue = self._has_client_redirect_cue(body_bytes)
+                has_script = b"<script" in body_bytes[:65536].lower()
+                is_transitional = has_redirect_cue or (
+                    (has_script or has_redirect_cue)
+                    and (cf_mitigated or looks_like_challenge_html(body_bytes))
                 )
+                last_dom_bytes: bytes | None = None
 
-            content_type = headers.get("content-type")
-            body = self._validate_body(
-                body,
-                content_type=content_type,
-                expected_format=request.expected_format,
-                status=status,
-                duration_ms=total_ms,
-                connect_ms=connect_ms,
-                page_ms=page_ms,
-            )
-            return FetchResult(
+                async def _race_wait(coro, budget: float) -> bool:
+                    if budget <= 0.05:
+                        return False
+                    wait_task = asyncio.create_task(coro)
+                    nav_task = asyncio.create_task(nav_response_event.wait())
+                    ov_task = asyncio.create_task(oversize.wait())
+                    rd_task = asyncio.create_task(unsafe_redirect.wait())
+                    group = (wait_task, nav_task, ov_task, rd_task)
+                    try:
+                        await asyncio.wait(
+                            set(group),
+                            timeout=budget,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if await _reap_tasks(group, min(1.0, self._cleanup_grace)):
+                            raise asyncio.CancelledError
+                    if unsafe_redirect.is_set():
+                        raise SourceFailure(
+                            "http_302",
+                            engine=self.id,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        )
+                    if oversize.is_set() or received_bytes[0] > request.max_bytes:
+                        raise SourceFailure(
+                            "response_too_large",
+                            engine=self.id,
+                            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+                            connect_ms=connect_ms,
+                            page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
+                        )
+                    return nav_response_event.is_set()
+
+                # Stage 1: Finish normal page `load` within remaining fetch_timeout budget.
+                load_budget = _remaining(deadline)
+                if load_budget > 0.05 and hasattr(page, "wait_for_load_state"):
+                    await _race_wait(
+                        page.wait_for_load_state("load", timeout=max(200, int(load_budget * 1000))),
+                        load_budget,
+                    )
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                    if dom_bytes is not None:
+                        last_dom_bytes = dom_bytes
+                    if unwrapped is not None:
+                        return None, unwrapped, dom_bytes
+
+                # Stage 2: For scripted pages, allow normal networkidle settle for async XHR/fetch.
+                if has_script and hasattr(page, "wait_for_load_state"):
+                    idle_budget = _remaining(deadline)
+                    if idle_budget > 0.05:
+                        await _race_wait(
+                            page.wait_for_load_state(
+                                "networkidle", timeout=max(200, int(idle_budget * 1000))
+                            ),
+                            idle_budget,
+                        )
+                        candidate = _next_unseen_response()
+                        if candidate is not None:
+                            return candidate, None, None
+                        unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                        if dom_bytes is not None:
+                            last_dom_bytes = dom_bytes
+                        if unwrapped is not None:
+                            return None, unwrapped, dom_bytes
+
+                # Stage 3: For transitional pages (client redirect or scripted interstitial),
+                # observe until a new navigation or valid DOM arrives or fetch_timeout ends.
+                while is_transitional:
+                    rem = _remaining(deadline)
+                    if rem <= 0.05:
+                        break
+                    nav_response_event.clear()
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    step = min(LIFECYCLE_POLL_INTERVAL, rem)
+                    await _race_wait(asyncio.sleep(step), step)
+                    candidate = _next_unseen_response()
+                    if candidate is not None:
+                        return candidate, None, None
+                    if status_code == 200:
+                        unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                        if dom_bytes is not None:
+                            last_dom_bytes = dom_bytes
+                        if unwrapped is not None:
+                            return None, unwrapped, dom_bytes
+
+                candidate = _next_unseen_response()
+                if candidate is not None:
+                    return candidate, None, None
+                if last_dom_bytes is None:
+                    unwrapped, dom_bytes = await _read_dom_snapshot(status_code)
+                    if dom_bytes is not None:
+                        last_dom_bytes = dom_bytes
+                    if unwrapped is not None:
+                        return None, unwrapped, dom_bytes
+                return None, None, last_dom_bytes
+
+            current_response = response
+            for hop in range(MAX_CLIENT_NAV_HOPS + 1):
+                status, headers, body = await _read_checked_response(current_response)
+                if status is None and headers is None and body is not None:
+                    # Superseded by immediate same-origin client navigation; inspect new response.
+                    seen_response_ids.add(id(body))
+                    current_response = body
+                    continue
+                page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                total_ms = max(0, int((time.monotonic() - started) * 1000))
+                content_type = headers.get("content-type")
+                retry_after = retry_after_seconds(headers.get("retry-after"), self.clock())
+                cf_mitigated = headers.get("cf-mitigated", "").lower() == "challenge"
+
+                # Judge success first by actual valid extracted data on HTTP 200.
+                if status == 200:
+                    extracted = self._try_extract_body(
+                        body,
+                        content_type=content_type,
+                        expected_format=request.expected_format,
+                    )
+                    if extracted is not None:
+                        return FetchResult(
+                            engine=self.id,
+                            status_code=status,
+                            content_type=content_type,
+                            headers=headers,
+                            body=extracted,
+                            duration_ms=total_ms,
+                            connect_ms=connect_ms,
+                            page_ms=page_ms,
+                        )
+
+                # Observe normal browser lifecycle for any HTML document (including intermediate
+                # non-200 or interstitial pages) instead of aborting prematurely.
+                dom_bytes: bytes | None = None
+                is_html_doc = looks_like_html(body) or (
+                    bool(content_type) and "html" in content_type.lower()
+                )
+                if (
+                    is_html_doc
+                    and hasattr(page, "wait_for_load_state")
+                    and hop < MAX_CLIENT_NAV_HOPS
+                ):
+                    next_resp, dom_extracted, dom_bytes = await _await_dynamic_settle(
+                        body, status_code=status, cf_mitigated=cf_mitigated
+                    )
+                    if next_resp is not None:
+                        seen_response_ids.add(id(next_resp))
+                        current_response = next_resp
+                        continue
+                    if dom_extracted is not None:
+                        page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                        total_ms = max(0, int((time.monotonic() - started) * 1000))
+                        return FetchResult(
+                            engine=self.id,
+                            status_code=status,
+                            content_type=content_type,
+                            headers=headers,
+                            body=dom_extracted,
+                            duration_ms=total_ms,
+                            connect_ms=connect_ms,
+                            page_ms=page_ms,
+                        )
+
+                # Final error classification after normal lifecycle completed without valid data.
+                final_page_ms = max(0, int((time.monotonic() - page_started) * 1000))
+                final_total_ms = max(0, int((time.monotonic() - started) * 1000))
+                if (
+                    cf_mitigated
+                    or looks_like_challenge_html(body)
+                    or (dom_bytes is not None and looks_like_challenge_html(dom_bytes))
+                ):
+                    raise SourceFailure(
+                        "access_challenge",
+                        retry_after=retry_after,
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=final_total_ms,
+                        connect_ms=connect_ms,
+                        page_ms=final_page_ms,
+                    )
+                if status != 200:
+                    raise SourceFailure(
+                        f"http_{status}",
+                        retry_after=retry_after,
+                        engine=self.id,
+                        http_status=status,
+                        duration_ms=final_total_ms,
+                        connect_ms=connect_ms,
+                        page_ms=final_page_ms,
+                    )
+
+                body = self._validate_body(
+                    body,
+                    content_type=content_type,
+                    expected_format=request.expected_format,
+                    status=status,
+                    duration_ms=final_total_ms,
+                    connect_ms=connect_ms,
+                    page_ms=final_page_ms,
+                )
+                return FetchResult(
+                    engine=self.id,
+                    status_code=status,
+                    content_type=content_type,
+                    headers=headers,
+                    body=body,
+                    duration_ms=final_total_ms,
+                    connect_ms=connect_ms,
+                    page_ms=final_page_ms,
+                )
+            raise SourceFailure(
+                "http_302",
                 engine=self.id,
-                status_code=status,
-                content_type=content_type,
-                headers=headers,
-                body=body,
-                duration_ms=total_ms,
+                duration_ms=max(0, int((time.monotonic() - started) * 1000)),
                 connect_ms=connect_ms,
-                page_ms=page_ms,
+                page_ms=max(0, int((time.monotonic() - page_started) * 1000)),
             )
         finally:
             cleanup_cancelled = False
@@ -1142,6 +1521,34 @@ class CloakBrowserEngine(CollectionEngine):
             if cleanup_cancelled:
                 raise asyncio.CancelledError
 
+    def _try_extract_body(
+        self,
+        body: bytes,
+        *,
+        content_type: str | None,
+        expected_format: str,
+    ) -> bytes | None:
+        cleaned = strip_utf8_bom(body)
+        if expected_format == "rss":
+            if is_rss_content_type(content_type) and not looks_like_html(cleaned):
+                return cleaned
+            if not looks_like_html(cleaned) and cleaned.lstrip().startswith(
+                (b"<?xml", b"<rss", b"<feed")
+            ):
+                return cleaned
+            if looks_like_html(cleaned):
+                return unwrap_browser_document(cleaned.decode("utf-8", errors="ignore"), "rss")
+            return None
+
+        # JSON expected
+        if not is_json_content_type(content_type, allow_empty=True):
+            if looks_like_html(cleaned):
+                return unwrap_browser_document(cleaned.decode("utf-8", errors="ignore"), "json")
+            return None
+        if looks_like_html(cleaned):
+            return unwrap_browser_document(cleaned.decode("utf-8", errors="ignore"), "json")
+        return cleaned
+
     def _validate_body(
         self,
         body: bytes,
@@ -1153,7 +1560,8 @@ class CloakBrowserEngine(CollectionEngine):
         connect_ms: int | None,
         page_ms: int | None,
     ) -> bytes:
-        if looks_like_challenge_html(body):
+        cleaned = strip_utf8_bom(body)
+        if looks_like_challenge_html(cleaned):
             raise SourceFailure(
                 "access_challenge",
                 engine=self.id,
@@ -1162,51 +1570,19 @@ class CloakBrowserEngine(CollectionEngine):
                 connect_ms=connect_ms,
                 page_ms=page_ms,
             )
-        if expected_format == "rss":
-            if not is_rss_content_type(content_type):
-                if looks_like_html(body) or not body.lstrip().startswith((b"<?xml", b"<rss")):
-                    raise SourceFailure(
-                        "unexpected_content_type",
-                        engine=self.id,
-                        http_status=status,
-                        duration_ms=duration_ms,
-                        connect_ms=connect_ms,
-                        page_ms=page_ms,
-                    )
-            elif looks_like_html(body):
-                raise SourceFailure(
-                    "unexpected_content_type",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=duration_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-            return body
-
-        # JSON expected
-        if not is_json_content_type(content_type, allow_empty=True):
-            raise SourceFailure(
-                "unexpected_content_type",
-                engine=self.id,
-                http_status=status,
-                duration_ms=duration_ms,
-                connect_ms=connect_ms,
-                page_ms=page_ms,
-            )
-        if looks_like_html(body):
-            unwrapped = unwrap_browser_document(body.decode("utf-8", errors="ignore"), "json")
-            if unwrapped is None:
-                raise SourceFailure(
-                    "unexpected_content_type",
-                    engine=self.id,
-                    http_status=status,
-                    duration_ms=duration_ms,
-                    connect_ms=connect_ms,
-                    page_ms=page_ms,
-                )
-            return unwrapped
-        return body
+        extracted = self._try_extract_body(
+            cleaned, content_type=content_type, expected_format=expected_format
+        )
+        if extracted is not None:
+            return extracted
+        raise SourceFailure(
+            "unexpected_content_type",
+            engine=self.id,
+            http_status=status,
+            duration_ms=duration_ms,
+            connect_ms=connect_ms,
+            page_ms=page_ms,
+        )
 
     async def _cleanup(self, cdp, page, context, browser, *, popup_tasks=None) -> bool:
         """Close owned browser resources with bounded per-step budgets.
