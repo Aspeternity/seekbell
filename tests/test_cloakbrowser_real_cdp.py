@@ -10,6 +10,7 @@ import asyncio
 import glob
 import gzip
 import json
+import logging
 import os
 import re
 import shutil
@@ -264,9 +265,16 @@ class _LocalTestHttpServer:
             raw = await asyncio.wait_for(reader.read(8192), timeout=2.0)
             if not raw:
                 return
-            first = raw.splitlines()[0].decode("latin1", errors="ignore")
+            lines = raw.decode("latin1", errors="ignore").splitlines()
+            first = lines[0]
             parts = first.split(" ")
             path = parts[1] if len(parts) > 1 else "/"
+            route_path = path.split("?", 1)[0]
+            req_headers: dict[str, str] = {}
+            for header_line in lines[1:]:
+                if ":" in header_line:
+                    k, v = header_line.split(":", 1)
+                    req_headers[k.strip().lower()] = v.strip()
             self.requests.append(path)
 
             if path == "/rss.xml":
@@ -504,6 +512,206 @@ class _LocalTestHttpServer:
                     {"items": [{"id": 77, "title": "Just a moment... cf-chl-opt discussion"}]}
                 ).encode("utf-8")
                 await self._send_fixed(writer, 200, "application/json; charset=utf-8", payload)
+            elif route_path == "/slow-rss.xml":
+                await asyncio.sleep(0.2)
+                body = rss(
+                    [
+                        {
+                            "id": 9903,
+                            "title": "Redirected 307 RSS Entry",
+                            "author": "carol",
+                            "category": "tech",
+                            "summary": "Delivered after HTTP 307 redirect",
+                        }
+                    ]
+                )
+                await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+            elif route_path == "/slow-hotlist.json":
+                await asyncio.sleep(0.2)
+                body = json.dumps(
+                    {
+                        "updated_at": 1700000100,
+                        "items": [{"id": "h307", "title": "Redirected 307 Hotlist", "rank": 1}],
+                    }
+                ).encode()
+                await self._send_fixed(writer, 200, "application/json; charset=utf-8", body)
+            elif route_path == "/redirect-307-rss":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /slow-rss.xml?token=SECRET_RSS_TOKEN\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-plain-rss":
+                body = b"Temporary Redirect"
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /slow-rss.xml\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    + f"Content-Length: {len(body)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + body
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-json":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /slow-hotlist.json?token=SECRET_JSON_TOKEN\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-chain-rss":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /redirect-307-rss\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-cookie-same":
+                if "sb_pass=1" in req_headers.get("cookie", ""):
+                    await asyncio.sleep(0.12)
+                    body = rss(
+                        [
+                            {
+                                "id": 9904,
+                                "title": "Cookie 307 RSS Entry",
+                                "author": "dave",
+                                "summary": "Delivered after same-URL 307 + Set-Cookie",
+                            }
+                        ]
+                    )
+                    await self._send_fixed(writer, 200, "application/rss+xml; charset=utf-8", body)
+                else:
+                    resp = (
+                        b"HTTP/1.1 307 Temporary Redirect\r\n"
+                        b"Location: /redirect-307-cookie-same\r\n"
+                        b"Set-Cookie: sb_pass=1; Path=/\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+            elif route_path == "/redirect-307-to-js-rss":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /js-redirect-rss\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/js-redirect-rss":
+                html = (
+                    b"<!doctype html><html><head><title>Loading</title></head><body>"
+                    b"<script>setTimeout(() => "
+                    b"window.location.replace('/slow-rss.xml'), 60);</script>"
+                    b"</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif route_path == "/redirect-307-to-403-to-307-json":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /intermediate-403-to-307-json\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/intermediate-403-to-307-json":
+                html = (
+                    b"<!doctype html><html><head><title>Just a moment...</title></head>"
+                    b"<body><script>"
+                    b"setTimeout(() => window.location.replace('/redirect-307-json'), 80);"
+                    b"</script></body></html>"
+                )
+                resp = (
+                    b"HTTP/1.1 403 Forbidden\r\n"
+                    b"Content-Type: text/html; charset=utf-8\r\n"
+                    b"cf-mitigated: challenge\r\n"
+                    + f"Content-Length: {len(html)}\r\n".encode()
+                    + b"Connection: close\r\n\r\n"
+                    + html
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-to-challenge-403":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /challenge-403\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/js-then-307-rss":
+                html = (
+                    b"<!doctype html><html><head></head><body>"
+                    b"<script>setTimeout(() => "
+                    b"window.location.replace('/redirect-307-rss'), 60);</script>"
+                    b"</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif route_path == "/ext-js-then-307-rss":
+                html = (
+                    b'<!doctype html><html><head><script src="/nav-307.js"></script></head>'
+                    b"<body>Loading...</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif route_path == "/nav-307.js":
+                js = b"setTimeout(() => window.location.replace('/redirect-307-plain-rss'), 60);"
+                await self._send_fixed(writer, 200, "application/javascript", js)
+            elif route_path == "/form-post-307-rss":
+                html = (
+                    b"<!doctype html><html><body>"
+                    b'<form id="f" method="POST" action="/post-307-target"></form>'
+                    b'<script>document.getElementById("f").submit();</script>'
+                    b"</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif route_path == "/post-307-target":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /slow-rss.xml\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-no-location":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Content-Type: text/plain; charset=utf-8\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/redirect-307-loop":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    b"Location: /redirect-307-loop?secret=LOOP_SECRET\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
+            elif route_path == "/js-then-307-loop":
+                html = (
+                    b"<!doctype html><html><body>"
+                    b"<script>setTimeout(() => "
+                    b"window.location.replace('/redirect-307-loop'), 50);</script>"
+                    b"</body></html>"
+                )
+                await self._send_fixed(writer, 200, "text/html; charset=utf-8", html)
+            elif route_path == "/redirect-307-forbidden":
+                resp = (
+                    b"HTTP/1.1 307 Temporary Redirect\r\n"
+                    + (
+                        f"Location: http://127.0.0.1:{self.forbidden_port}"
+                        "/secret?secret=FORBIDDEN_SECRET\r\n"
+                    ).encode()
+                    + b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                writer.write(resp)
+                await writer.drain()
             else:
                 await self._send_fixed(writer, 404, "text/plain", b"not found")
         except Exception:
@@ -1111,6 +1319,220 @@ def test_real_cdp_full_browser_lifecycle_intermediate_non200_and_valid_data_firs
         finally:
             await eng.aclose()
             await srv.stop()
+            cdp.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Real Chromium CDP test runs on Linux/WSL")
+def test_real_cdp_http_307_redirects_and_sanitized_diagnostics(monkeypatch, caplog):
+    """Real Chromium CDP regression suite for HTTP 307 temporary redirects & sanitized logs.
+
+    Covers:
+    1. Standard 307 Temporary Redirect (empty & text/plain, chained, same-URL + Set-Cookie)
+       to normal RSS and JSON payloads.
+    2. 307 -> HTML/challenge -> JS redirect -> (307 ->) RSS/JSON (monotonic response selection,
+       never regressing to an earlier 307 response).
+    3. HTML / external-script / POST-form navigation hitting an intermediate 307 before slow
+       200 RSS/JSON (never aborting prematurely on the intermediate 307 hop).
+    4. 307 -> 403 challenge classified accurately as access_challenge (not http_307).
+    5. Terminal 307 without Location, 307 redirect loops (direct and after JS), and forbidden
+       cross-port 307 redirects fail promptly with sanitized warning logs (zero query secrets).
+    """
+    binary = _require_chromium_binary()
+    _ensure_playwright_node_driver_usable(monkeypatch)
+    caplog.set_level(logging.WARNING, logger="seekbell.collectors.cloakbrowser_engine")
+
+    async def scenario():
+        cdp = _LocalChromiumCDP(binary)
+        forbidden = _LocalTestHttpServer()
+        await forbidden.start()
+        srv = _LocalTestHttpServer(forbidden_port=forbidden.port)
+        await cdp.start()
+        await srv.start()
+        eng = CloakBrowserEngine(allow_local_targets=True)
+        cfg = {
+            "cdp_url": cdp.cdp_url,
+            "geoip": False,
+            "connect_timeout": 10,
+            "fetch_timeout": 15,
+            "max_concurrency": 1,
+        }
+        try:
+            baseline_targets = len(await cdp.page_targets())
+
+            # 1. Standard direct 307 redirects to RSS and JSON (empty, text/plain, chained, cookie)
+            for path, expected_title in (
+                ("/redirect-307-rss", "Redirected 307 RSS Entry"),
+                ("/redirect-307-plain-rss", "Redirected 307 RSS Entry"),
+                ("/redirect-307-chain-rss", "Redirected 307 RSS Entry"),
+                ("/redirect-307-cookie-same", "Cookie 307 RSS Entry"),
+            ):
+                res = await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}{path}",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+                assert res.status_code == 200
+                assert parse_rss(res.body).entries[0].title == expected_title
+
+            json_res = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/redirect-307-json",
+                    expected_format="json",
+                    website_id="linuxdo",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert json_res.status_code == 200
+            assert json.loads(json_res.body)["items"][0]["title"] == "Redirected 307 Hotlist"
+
+            # 2. 307 -> JS HTML -> RSS and 307 -> 403 challenge HTML -> JS -> 307 -> JSON
+            res_307_js = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/redirect-307-to-js-rss",
+                    expected_format="rss",
+                    website_id="linuxdo",
+                    accept="application/rss+xml",
+                ),
+                cfg,
+            )
+            assert res_307_js.status_code == 200
+            assert parse_rss(res_307_js.body).entries[0].title == "Redirected 307 RSS Entry"
+
+            res_307_chal_307 = await eng.fetch(
+                FetchRequest(
+                    url=f"{srv.base_url}/redirect-307-to-403-to-307-json",
+                    expected_format="json",
+                    website_id="linuxdo",
+                    accept="application/json",
+                ),
+                cfg,
+            )
+            assert res_307_chal_307.status_code == 200
+            assert (
+                json.loads(res_307_chal_307.body)["items"][0]["title"] == "Redirected 307 Hotlist"
+            )
+
+            # 3. Client nav (inline JS, external JS, POST form) -> intermediate 307 -> slow RSS
+            for path in ("/js-then-307-rss", "/ext-js-then-307-rss", "/form-post-307-rss"):
+                res_client = await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}{path}",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+                assert res_client.status_code == 200
+                assert parse_rss(res_client.body).entries[0].title == "Redirected 307 RSS Entry"
+
+            # 4. 307 -> 403 challenge must classify as access_challenge (NOT stale http_307)
+            caplog.clear()
+            with pytest.raises(SourceFailure) as chal_exc:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/redirect-307-to-challenge-403",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert chal_exc.value.code == "access_challenge"
+            assert chal_exc.value.http_status == 403
+            assert chal_exc.value.retry_after == 30
+            assert any(
+                "code=access_challenge" in rec.message
+                and "status_trail=" in rec.message
+                and "307" in rec.message
+                and "stage=final_classification" in rec.message
+                for rec in caplog.records
+            )
+
+            # 5. Terminal 307 without Location fails promptly as http_307 with diagnostic log
+            caplog.clear()
+            started_term = time.monotonic()
+            with pytest.raises(SourceFailure) as term_exc:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/redirect-307-no-location",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert time.monotonic() - started_term < 5.0
+            assert term_exc.value.code == "http_307"
+            assert term_exc.value.http_status == 307
+            assert any(
+                "code=http_307" in rec.message
+                and "location=-" in rec.message
+                and "content_type=text/plain" in rec.message
+                and "stage=final_classification" in rec.message
+                for rec in caplog.records
+            )
+
+            # 6. Direct and client-nav 307 loops fail promptly without hanging and redact query
+            for path, expected_stage in (
+                ("/redirect-307-loop", "stage=goto_redirect_loop"),
+                ("/js-then-307-loop", "stage=redirect_nav_failed"),
+            ):
+                caplog.clear()
+                started_loop = time.monotonic()
+                with pytest.raises(SourceFailure) as loop_exc:
+                    await eng.fetch(
+                        FetchRequest(
+                            url=f"{srv.base_url}{path}",
+                            expected_format="rss",
+                            website_id="linuxdo",
+                            accept="application/rss+xml",
+                        ),
+                        cfg,
+                    )
+                assert time.monotonic() - started_loop < 5.0
+                assert loop_exc.value.code == "http_307"
+                assert loop_exc.value.http_status == 307
+                joined = "\n".join(rec.message for rec in caplog.records)
+                assert expected_stage in joined
+                assert "ERR_TOO_MANY_REDIRECTS" in joined
+                assert "location=/redirect-307-loop?<redacted>" in joined
+                assert "LOOP_SECRET" not in joined
+
+            # 7. Cross-port 307 redirect is blocked before reaching forbidden port & logs redacted
+            caplog.clear()
+            with pytest.raises(SourceFailure) as forb_exc:
+                await eng.fetch(
+                    FetchRequest(
+                        url=f"{srv.base_url}/redirect-307-forbidden",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    cfg,
+                )
+            assert forb_exc.value.code == "http_302"
+            assert forbidden.requests == []
+            forb_logs = "\n".join(rec.message for rec in caplog.records)
+            assert "code=http_302" in forb_logs
+            assert "FORBIDDEN_SECRET" not in forb_logs
+            assert "SECRET_RSS_TOKEN" not in forb_logs
+            assert "SECRET_JSON_TOKEN" not in forb_logs
+
+            assert eng._active == 0
+            targets = await _wait_for_target_baseline(cdp, baseline_targets)
+            assert len(targets) <= baseline_targets
+        finally:
+            await eng.aclose()
+            await srv.stop()
+            await forbidden.stop()
             cdp.stop()
 
     asyncio.run(scenario())

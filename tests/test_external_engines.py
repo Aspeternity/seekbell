@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 
 import httpx
 import pytest
@@ -11,7 +12,11 @@ from seekbell.collectors.base import (
     FetchRequest,
     installed_package_version,
 )
-from seekbell.collectors.cloakbrowser_engine import CloakBrowserEngine
+from seekbell.collectors.cloakbrowser_engine import (
+    CloakBrowserEngine,
+    _sanitize_nav_error_for_log,
+    _sanitize_url_for_log,
+)
 from seekbell.collectors.flaresolverr_engine import FlareSolverrEngine
 from seekbell.domain.errors import SourceFailure
 
@@ -1000,5 +1005,281 @@ def test_flaresolverr_and_cloakbrowser_valid_data_first_even_with_challenge_titl
             assert json.loads(res.body)["items"][0]["title"] == "Just a moment... cf-chl-opt"
         finally:
             await cloak.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_cloakbrowser_log_sanitizers_redact_secrets_and_call_logs():
+    assert (
+        _sanitize_url_for_log("https://user:pass@example.invalid/latest.rss?token=SECRET&a=1#frag")
+        == "https://example.invalid/latest.rss?<redacted>"
+    )
+    assert _sanitize_url_for_log("/latest.rss?__cf_chl_tk=TOPSECRET") == "/latest.rss?<redacted>"
+    assert _sanitize_url_for_log("javascript:alert(1)") == "javascript:<redacted>"
+    assert _sanitize_url_for_log("https://example.invalid:443/latest.rss\r\n") == (
+        "https://example.invalid/latest.rss"
+    )
+    sanitized_err = _sanitize_nav_error_for_log(
+        "Page.goto: net::ERR_TOO_MANY_REDIRECTS at https://user:pw@example.invalid/a?tk=SECRET\n"
+        'Call log:\n  - navigating to "https://example.invalid/a?tk=SECRET"'
+    )
+    assert "SECRET" not in sanitized_err
+    assert "user:pw" not in sanitized_err
+    assert "Call log" not in sanitized_err
+    assert "net::ERR_TOO_MANY_REDIRECTS" in sanitized_err
+    assert "https://example.invalid/a?<redacted>" in sanitized_err
+
+
+def test_cloakbrowser_http_307_redirect_selection_and_non_main_frame_isolation(caplog):
+    """Unit regression for HTTP 307 response handling, monotonic selection, and frame isolation."""
+    caplog.set_level(logging.WARNING, logger="seekbell.collectors.cloakbrowser_engine")
+
+    async def scenario():
+        class EventFakeRequest(FakeRequest):
+            def __init__(
+                self,
+                url,
+                *,
+                is_nav=True,
+                resource_type="document",
+                frame=None,
+                frame_raises=False,
+                redirected_from=None,
+                redirected_to=None,
+                response_obj=None,
+            ):
+                super().__init__(url, is_nav=is_nav, resource_type=resource_type)
+                self._frame = frame
+                self._frame_raises = frame_raises
+                self.redirected_from = redirected_from
+                self.redirected_to = redirected_to
+                self._response_obj = response_obj
+
+            @property
+            def frame(self):
+                if self._frame_raises:
+                    raise RuntimeError("Frame not attached yet")
+                return self._frame
+
+            async def response(self):
+                return self._response_obj
+
+        class EventFakeResponse(FakeResponse):
+            def __init__(self, *, url, status=200, headers=None, body=b"", request=None):
+                super().__init__(url=url, status=status, headers=headers, body=body)
+                self.request = request
+
+            async def body(self):
+                if 300 <= self.status <= 399:
+                    raise RuntimeError("Response body is unavailable for redirect responses")
+                return await super().body()
+
+        class EventFakePage(FakePage):
+            def __init__(self, goto_impl, cdp):
+                super().__init__(goto_impl, cdp)
+                self.main_frame = object()
+                self._listeners = {}
+
+            def on(self, event, callback):
+                self._listeners.setdefault(event, []).append(callback)
+
+            def emit(self, event, payload):
+                for cb in list(self._listeners.get(event, ())):
+                    cb(payload)
+
+            async def wait_for_load_state(self, state="load", timeout=1000):
+                await asyncio.sleep(0.02)
+
+            async def content(self):
+                return "<html><body>waiting</body></html>"
+
+        class EventFakeContext(FakeContext):
+            async def new_page(self):
+                cdp = FakeCdpSession()
+                page = EventFakePage(self._goto_impl, cdp)
+                self.pages.append(page)
+                self.cdps.append(cdp)
+                return page
+
+        class EventFakeBrowser(FakeBrowser):
+            async def new_context(self, **kwargs):
+                ctx = EventFakeContext(self._goto_impl)
+                self.created_contexts.append(ctx)
+                self.contexts.append(ctx)
+                return ctx
+
+        class EventFakePlaywright(FakePlaywright):
+            async def connect_over_cdp(self, ws_url, *, timeout=10000):
+                b = EventFakeBrowser(self._goto_impl)
+                self.browsers.append(b)
+                return b
+
+        # 1. goto returns 307 (text/plain) whose redirected_to resolves to 200 RSS
+        async def goto_307_with_redirected_to(page, url, timeout):
+            final_req = EventFakeRequest(
+                "https://linux.do/latest.rss", is_nav=True, frame=page.main_frame
+            )
+            final_resp = EventFakeResponse(
+                url="https://linux.do/latest.rss",
+                status=200,
+                headers={"Content-Type": "application/rss+xml"},
+                body=rss([{"id": 9307, "title": "After 307"}]),
+                request=final_req,
+            )
+            final_req._response_obj = final_resp
+            hop_req = EventFakeRequest(
+                url, is_nav=True, frame=page.main_frame, redirected_to=final_req
+            )
+            final_req.redirected_from = hop_req
+            return EventFakeResponse(
+                url=url,
+                status=307,
+                headers={"Content-Type": "text/plain", "Location": "/latest.rss"},
+                request=hop_req,
+            )
+
+        pw1 = EventFakePlaywright(goto_307_with_redirected_to)
+        eng1 = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw1),
+        )
+        try:
+            res = await eng1.fetch(
+                FetchRequest(
+                    url="https://linux.do/latest.rss",
+                    expected_format="rss",
+                    website_id="linuxdo",
+                    accept="application/rss+xml",
+                ),
+                {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 15},
+            )
+            assert res.status_code == 200
+            assert b"After 307" in res.body
+        finally:
+            await eng1.aclose()
+
+        # 2. Unowned/popup 307 & intermediate main-frame 307 are ignored until final 200 JSON
+        async def goto_html_then_popup_and_307(page, url, timeout):
+            req_html = EventFakeRequest(url, is_nav=True, frame=page.main_frame)
+            resp_html = EventFakeResponse(
+                url=url,
+                status=200,
+                headers={"Content-Type": "text/html"},
+                body=(
+                    b"<!doctype html><html><body>"
+                    b"<script>location.replace('/x')</script></body></html>"
+                ),
+                request=req_html,
+            )
+            page.emit("response", resp_html)
+
+            async def emit_later():
+                await asyncio.sleep(0.03)
+                # Popup navigation whose req.frame raises must be ignored by _on_page_response
+                popup_req = EventFakeRequest(
+                    "https://linux.do/popup-307", is_nav=True, frame_raises=True
+                )
+                page.emit(
+                    "response",
+                    EventFakeResponse(
+                        url="https://linux.do/popup-307",
+                        status=307,
+                        headers={"Content-Type": "text/plain"},
+                        request=popup_req,
+                    ),
+                )
+                # Main-frame intermediate 307 with Location must not wake final selection
+                redir_req = EventFakeRequest(
+                    "https://linux.do/hop", is_nav=True, frame=page.main_frame
+                )
+                page.emit(
+                    "response",
+                    EventFakeResponse(
+                        url="https://linux.do/hop",
+                        status=307,
+                        headers={"Content-Type": "text/plain", "Location": "/final.json"},
+                        request=redir_req,
+                    ),
+                )
+                await asyncio.sleep(0.05)
+                ok_req = EventFakeRequest(
+                    "https://linux.do/final.json",
+                    is_nav=True,
+                    frame=page.main_frame,
+                    redirected_from=redir_req,
+                )
+                page.emit(
+                    "response",
+                    EventFakeResponse(
+                        url="https://linux.do/final.json",
+                        status=200,
+                        headers={"Content-Type": "application/json"},
+                        body=b'{"items": [{"id": "ok-307"}]}',
+                        request=ok_req,
+                    ),
+                )
+
+            asyncio.create_task(emit_later())
+            return resp_html
+
+        pw2 = EventFakePlaywright(goto_html_then_popup_and_307)
+        eng2 = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw2),
+        )
+        try:
+            res2 = await eng2.fetch(
+                FetchRequest(
+                    url="https://linux.do/hot.json",
+                    expected_format="json",
+                    website_id="linuxdo",
+                    accept="application/json",
+                ),
+                {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 15},
+            )
+            assert res2.status_code == 200
+            assert json.loads(res2.body)["items"][0]["id"] == "ok-307"
+        finally:
+            await eng2.aclose()
+
+        # 3. Terminal 307 without Location fails with http_307 and emits sanitized warning log
+        async def goto_terminal_307(page, url, timeout):
+            req_307 = EventFakeRequest(url, is_nav=True, frame=page.main_frame)
+            resp_307 = EventFakeResponse(
+                url=url,
+                status=307,
+                headers={"Content-Type": "text/plain"},
+                request=req_307,
+            )
+            page.emit("response", resp_307)
+            return resp_307
+
+        caplog.clear()
+        pw3 = EventFakePlaywright(goto_terminal_307)
+        eng3 = CloakBrowserEngine(
+            transport=_cloakserve_transport(),
+            playwright_factory=lambda: asyncio.sleep(0, result=pw3),
+        )
+        try:
+            with pytest.raises(SourceFailure) as exc:
+                await eng3.fetch(
+                    FetchRequest(
+                        url="https://linux.do/latest.rss?token=SHOULD_NOT_LEAK",
+                        expected_format="rss",
+                        website_id="linuxdo",
+                        accept="application/rss+xml",
+                    ),
+                    {"cdp_url": "http://cloakbrowser:9222", "fetch_timeout": 15},
+                )
+            assert exc.value.code == "http_307"
+            assert exc.value.http_status == 307
+            joined = "\n".join(rec.message for rec in caplog.records)
+            assert "code=http_307" in joined
+            assert "stage=final_classification" in joined
+            assert "location=-" in joined
+            assert "final_url=https://linux.do/latest.rss?<redacted>" in joined
+            assert "SHOULD_NOT_LEAK" not in joined
+        finally:
+            await eng3.aclose()
 
     asyncio.run(scenario())
