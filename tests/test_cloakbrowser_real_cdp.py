@@ -11,6 +11,7 @@ import glob
 import gzip
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -108,18 +109,12 @@ def _ensure_playwright_node_driver_usable(monkeypatch: pytest.MonkeyPatch | None
             os.environ["PLAYWRIGHT_NODEJS_PATH"] = sys_node
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 class _LocalChromiumCDP:
     """Manages a local headless Chromium process with CDP enabled on 127.0.0.1."""
 
     def __init__(self, binary: str, port: int | None = None):
         self.binary = binary
-        self.port = port or _free_port()
+        self.port: int = int(port) if port else 0
         self.proc: subprocess.Popen | None = None
         self._profile_dir: tempfile.TemporaryDirectory | None = None
 
@@ -127,9 +122,29 @@ class _LocalChromiumCDP:
     def cdp_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
+    def _discover_bound_port(self, profile_dir: Path, stderr_path: Path) -> int:
+        active_port = profile_dir / "DevToolsActivePort"
+        if active_port.is_file():
+            with suppress(OSError, ValueError):
+                lines = active_port.read_text(encoding="utf-8", errors="replace").splitlines()
+                if lines and lines[0].strip().isdigit():
+                    bound = int(lines[0].strip())
+                    if bound > 0:
+                        return bound
+        if stderr_path.is_file():
+            with suppress(OSError, ValueError):
+                stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+                match = re.search(r"DevTools listening on ws://[^\s:]+:(\d+)/", stderr_text)
+                if match:
+                    bound = int(match.group(1))
+                    if bound > 0:
+                        return bound
+        return 0
+
     async def start(self) -> None:
         self._profile_dir = tempfile.TemporaryDirectory(prefix="seekbell-cdp-")
-        stderr_path = Path(self._profile_dir.name) / "stderr.log"
+        profile_path = Path(self._profile_dir.name)
+        stderr_path = profile_path / "stderr.log"
         headless_flag = (
             "--headless" if "headless-shell" in Path(self.binary).name else "--headless=new"
         )
@@ -144,6 +159,11 @@ class _LocalChromiumCDP:
                     "--no-sandbox",
                     "--disable-gpu",
                     "--disable-dev-shm-usage",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-component-update",
+                    "--disable-background-timer-throttling",
                     "--disable-background-networking",
                     "--disable-sync",
                     "--metrics-recording-only",
@@ -152,24 +172,38 @@ class _LocalChromiumCDP:
                 stdout=subprocess.DEVNULL,
                 stderr=stderr_file,
             )
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 30.0
         async with httpx.AsyncClient(trust_env=False) as client:
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
                     err_text = ""
                     with suppress(Exception):
                         err_text = stderr_path.read_text(encoding="utf-8", errors="replace")[:400]
+                    code = self.proc.returncode
+                    self.stop()
                     raise RuntimeError(
-                        f"Chromium ({self.binary}) exited early with code "
-                        f"{self.proc.returncode}: {err_text}"
+                        f"Chromium ({self.binary}) exited early with code {code}: {err_text}"
                     )
-                try:
-                    resp = await client.get(f"{self.cdp_url}/json/version", timeout=0.5)
-                    if resp.status_code == 200 and resp.json().get("webSocketDebuggerUrl"):
-                        return
-                except Exception:
-                    await asyncio.sleep(0.1)
-        raise RuntimeError("Timed out waiting for local Chromium CDP /json/version")
+                if self.port == 0:
+                    discovered = self._discover_bound_port(profile_path, stderr_path)
+                    if discovered > 0:
+                        self.port = discovered
+                if self.port > 0:
+                    try:
+                        resp = await client.get(f"{self.cdp_url}/json/version", timeout=1.0)
+                        if resp.status_code == 200 and resp.json().get("webSocketDebuggerUrl"):
+                            return
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.1)
+        err_text = ""
+        with suppress(Exception):
+            err_text = stderr_path.read_text(encoding="utf-8", errors="replace")[-600:]
+        self.stop()
+        raise RuntimeError(
+            f"Timed out waiting for local Chromium CDP /json/version "
+            f"(binary={self.binary}, port={self.port}): {err_text}"
+        )
 
     async def page_targets(self) -> list[dict]:
         async with httpx.AsyncClient(trust_env=False) as client:
@@ -884,10 +918,10 @@ def test_real_cdp_external_service_crash_and_recovery(monkeypatch):
     _ensure_playwright_node_driver_usable(monkeypatch)
 
     async def scenario():
-        port = _free_port()
-        cdp = _LocalChromiumCDP(binary, port=port)
+        cdp = _LocalChromiumCDP(binary)
         srv = _LocalTestHttpServer()
         await cdp.start()
+        port = cdp.port
         await srv.start()
         eng = CloakBrowserEngine(allow_local_targets=True)
         cfg = {
