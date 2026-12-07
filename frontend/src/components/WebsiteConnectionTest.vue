@@ -91,7 +91,7 @@ function test() {
       engineNote,
       draftNote,
       props.websiteId === 'linuxdo'
-        ? '将请求一次官方 RSS，每 60 秒最多测试一次；可提前验证连接，仍遵守站点要求的等待时间；不会启用网站，也不会改变历史、去重或基线。'
+        ? '将请求一次官方 RSS，每 60 秒最多测试一次；可提前验证连接，仍遵守站点要求的等待时间（含 429 限流与 Retry-After）；不会启用网站，也不会改变历史、去重或基线。'
         : '将请求一次官方 RSS（2 秒防连点间隔），不会启用网站，也不会改变后台采集周期、历史、去重或基线。',
     ]
       .filter(Boolean)
@@ -119,7 +119,7 @@ onBeforeUnmount(() => {
       本次测试使用已保存的新帖引擎：<strong>{{ engineLabel(savedEngine) }}</strong
       >。
       <template v-if="websiteId === 'linuxdo'">
-        每 60 秒最多测试一次，遵守站点等待时间，不影响历史与基线。
+        每 60 秒最多测试一次，遵守站点等待时间（含 429 限流与 Retry-After），不影响历史与基线。
       </template>
       <template v-else> 与后台正式采集复用同一套抓取和解析逻辑，不影响历史、基线和去重。 </template>
     </p>
@@ -151,7 +151,8 @@ onBeforeUnmount(() => {
       }}
     </p>
     <p v-if="!testing && waiting && latest" class="small-note connection-cooldown">
-      下次可测试时间：{{ time(latest.next_attempt_at) }}
+      下次可测试时间：{{ time(latest.next_attempt_at)
+      }}<template v-if="latest.wait_label">（{{ latest.wait_label }}）</template>
     </p>
     <p v-if="historyError" class="small-note" role="alert">
       上次测试记录读取失败：{{ historyError }}。可点击“测试连接”检查当前连接。

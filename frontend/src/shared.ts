@@ -99,6 +99,12 @@ export interface ConnectionCheck {
   state_generation?: number | null
   current_generation?: number
   is_current_cycle?: boolean
+  wait_reason?: string | null
+  wait_label?: string | null
+  wait_code?: string | null
+  site_limit_until?: number | null
+  site_limit_reason?: string | null
+  site_limit_label?: string | null
 }
 
 export interface WebsiteRemovePreview {

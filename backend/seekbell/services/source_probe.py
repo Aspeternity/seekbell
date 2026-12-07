@@ -23,8 +23,10 @@ from seekbell.services.request_budget import (
     MANUAL_RETRY_GAP,
     MAX_RETRY_AFTER,
     REQUEST_GAP,
+    WAIT_REASON_LABELS,
     _sync_summary,
     request_state,
+    request_state_detail,
 )
 from seekbell.services.runtime_state import source_cycle_matches
 from seekbell.sites.labels import website_label
@@ -39,6 +41,49 @@ class ProbeConflict(Exception):
         super().__init__(message)
 
 
+def _linuxdo_manual_wait(session: Session, probe, at: float) -> dict:
+    """Unified manual probe wait detail for LINUX DO (Retry-After, 429, 60s quota, 2s gap)."""
+    own = (
+        (probe.finished_at if probe.finished_at is not None else probe.started_at)
+        + (MANUAL_RETRY_GAP if probe.status in ("success", "failure") else REQUEST_GAP)
+        if probe is not None
+        else 0.0
+    )
+    detail = request_state_detail(session, "linuxdo", at, manual=True)
+    until = max(own, detail["until"])
+    if until <= at:
+        reason, code = None, None
+    elif (
+        detail["reason"] in ("server_retry_after", "rate_limit")
+        and detail["until"] > at
+        and detail["until"] >= own - 1.0
+    ):
+        reason, code = detail["reason"], detail["code"]
+    elif (
+        detail["until"] >= own
+        and detail["reason"] == "manual_cooldown"
+        or (
+            probe is not None
+            and probe.status in ("success", "failure")
+            and own == until
+            and own > at
+        )
+    ):
+        reason, code = "manual_cooldown", "manual_cooldown"
+    else:
+        reason, code = "request_gap", "source_cooldown"
+    return {
+        "until": until,
+        "reason": reason,
+        "code": code,
+        "label": WAIT_REASON_LABELS.get(reason),
+        "site_limit_until": detail["site_limit_until"] or None,
+        "site_limit_reason": detail["site_limit_reason"],
+        "site_limit_label": WAIT_REASON_LABELS.get(detail["site_limit_reason"]),
+        "site_limit_code": detail["site_limit_code"],
+    }
+
+
 def probe_view(
     probe,
     *,
@@ -46,6 +91,7 @@ def probe_view(
     state=None,
     configured_engine_id=None,
     engine_available=True,
+    wait=None,
 ):
     if probe is None:
         return None
@@ -91,22 +137,23 @@ def probe_view(
         "state_generation": probe_gen,
         "current_generation": current_gen,
         "is_current_cycle": is_current_cycle,
+        "wait_reason": wait["reason"] if wait else None,
+        "wait_label": wait["label"] if wait else None,
+        "wait_code": wait["code"] if wait else None,
+        "site_limit_until": wait["site_limit_until"] if wait else None,
+        "site_limit_reason": wait["site_limit_reason"] if wait else None,
+        "site_limit_label": wait["site_limit_label"] if wait else None,
     }
 
 
 def next_test_at(session, source, state, probe, at):
     if source.website_id == "linuxdo":
-        own = (
-            (probe.finished_at if probe.finished_at is not None else probe.started_at)
-            + (MANUAL_RETRY_GAP if probe.status in ("success", "failure") else REQUEST_GAP)
-            if probe is not None
-            else 0
-        )
-        return max(own, request_state(session, "linuxdo", at, manual=True)[0])
+        return _linuxdo_manual_wait(session, probe, at)["until"]
     return max(test_due(state, probe), request_state(session, source.website_id, at)[0])
 
 
-def get_probe(engine, website_id):
+def get_probe(engine, website_id, *, at=None):
+    now = time.time() if at is None else at
     with Session(engine) as session:
         source = session.scalar(select(Source).where(Source.website_id == website_id))
         if source is None or session.get(WebsiteInstallation, website_id) is None:
@@ -117,15 +164,21 @@ def get_probe(engine, website_id):
         state = session.get(SourceState, source.id)
         rss_engine_id, _ = website_engine_settings(session, website_id)
         snap = snapshot_engine(session, rss_engine_id)
+        wait = _linuxdo_manual_wait(session, probe, now) if website_id == "linuxdo" else None
         result = probe_view(
             probe,
             source=source,
             state=state,
             configured_engine_id=rss_engine_id,
             engine_available=snap.available,
+            wait=wait,
         )
         if result:
-            result["next_attempt_at"] = next_test_at(session, source, state, probe, time.time())
+            result["next_attempt_at"] = (
+                wait["until"]
+                if wait is not None
+                else next_test_at(session, source, state, probe, now)
+            )
         return result
 
 
@@ -168,19 +221,14 @@ def reserve(engine, source_id, at):
             delay = next_at - at
             reason = "连接测试操作过于频繁"
             if source.website_id == "linuxdo":
-                _, code = request_state(session, "linuxdo", at, manual=True)
-                recent_probe = (
-                    probe is not None
-                    and probe.status in ("success", "failure")
-                    and (probe.finished_at if probe.finished_at is not None else probe.started_at)
-                    + MANUAL_RETRY_GAP
-                    > at
-                )
+                wait = _linuxdo_manual_wait(session, probe, at)
                 reason = (
                     "来源要求稍后再试，连接测试也需等待"
-                    if code == "server_retry_after"
+                    if wait["reason"] == "server_retry_after"
+                    else "来源请求受限（HTTP 429），连接测试也需等待"
+                    if wait["reason"] == "rate_limit"
                     else "连接测试每 60 秒最多一次"
-                    if code == "manual_cooldown" or recent_probe
+                    if wait["reason"] == "manual_cooldown"
                     else "正在等待同站请求间隔，请稍后重试"
                 )
             elif (
@@ -291,6 +339,12 @@ def finish(
                 "state_generation": expected_generation,
                 "current_generation": int(state.state_generation or 1),
                 "is_current_cycle": False,
+                "wait_reason": None,
+                "wait_label": None,
+                "wait_code": None,
+                "site_limit_until": None,
+                "site_limit_reason": None,
+                "site_limit_label": None,
             }
         linuxdo = source.website_id == "linuxdo"
         cooldown = MANUAL_RETRY_GAP if linuxdo else TEST_COOLDOWN_SECONDS
@@ -336,12 +390,14 @@ def finish(
                 # Schedule a real collection; leave failure/baseline/history
                 # evidence untouched until that collection actually succeeds.
                 state.next_attempt_at = min(state.next_attempt_at, at + REQUEST_GAP)
+        wait = _linuxdo_manual_wait(session, probe, at) if linuxdo else None
         return probe_view(
             probe,
             source=source,
             state=state,
             configured_engine_id=rss_engine_id,
             engine_available=snap.available,
+            wait=wait,
         )
 
 
@@ -398,6 +454,12 @@ def finish_deferred(
                 "state_generation": expected_generation,
                 "current_generation": int(state.state_generation or 1),
                 "is_current_cycle": False,
+                "wait_reason": None,
+                "wait_label": None,
+                "wait_code": None,
+                "site_limit_until": None,
+                "site_limit_reason": None,
+                "site_limit_label": None,
             }
         probe.finished_at = at
         probe.next_attempt_at = error.next_attempt_at
@@ -408,17 +470,17 @@ def finish_deferred(
             probe.engine_id = engine_id
         if duration_ms is not None:
             probe.duration_ms = duration_ms
+        wait = None
         if source.website_id == "linuxdo":
-            probe.next_attempt_at = max(
-                probe.next_attempt_at,
-                next_test_at(session, source, state, probe, at),
-            )
+            wait = _linuxdo_manual_wait(session, probe, at)
+            probe.next_attempt_at = max(probe.next_attempt_at, wait["until"])
         return probe_view(
             probe,
             source=source,
             state=state,
             configured_engine_id=rss_engine_id,
             engine_available=snap.available,
+            wait=wait,
         )
 
 

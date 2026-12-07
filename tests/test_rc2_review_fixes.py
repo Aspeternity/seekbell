@@ -1,4 +1,4 @@
-"""RC.2 Round-1 code review regression & concurrency reproducers (H01–H04, M01–M03)."""
+"""RC.2 code review regression & concurrency reproducers (H01–H06, M01–M03)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from seekbell.collectors.base import ENGINE_CLOAKBROWSER, ENGINE_HTTPX
+from seekbell.collectors.rss import RssCollector
 from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
@@ -27,13 +28,15 @@ from seekbell.db.models import (
 from seekbell.db.runtime import create_database_engine, migrate
 from seekbell.db.transactions import write_session
 from seekbell.domain.delivery import SendResult
-from seekbell.domain.errors import SourceFailure
+from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.main import create_app
+from seekbell.services import hotlist_probe, operations, source_probe
 from seekbell.services.alerts import AlertWorker, observe
+from seekbell.services.collection import SourceRunner
 from seekbell.services.hotlists import HotlistService
 from seekbell.services.ingestion import Ingestion
 from seekbell.services.manual_sending import ManualSending
-from seekbell.services.request_budget import WebsiteRequestBudget
+from seekbell.services.request_budget import WebsiteRequestBudget, request_state_detail
 from seekbell.services.runtime_state import (
     reset_hotlist_cycle,
     reset_source_cycle,
@@ -868,5 +871,445 @@ def test_m03_hotlist_prepare_load_concurrent_with_full_removal_cannot_resurrect_
             finally:
                 allow_return.set()
                 await hotlists.aclose()
+
+        asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# H05: Out-of-order Option B full removal & concurrent re-add callbacks
+# ---------------------------------------------------------------------------
+
+
+def test_h05_full_removal_and_readd_out_of_order_callbacks(tmp_path):
+    """Late Option B clear_cache=True must purge stale pre-delete cache without harming new gen."""
+    app = create_app(Settings(data_dir=tmp_path), runtime_factory=PassiveRuntime)
+    now = [time.time()]
+    with TestClient(app) as client:
+        authenticate(client)
+        _install_site(client, "nodeseek", enabled=True)
+
+        async def scenario():
+            phase = ["gen1"]
+            daily_started = asyncio.Event()
+            daily_release = asyncio.Event()
+
+            async def handler(request):
+                path_str = request.url.path
+                if path_str == "/daily.json":
+                    period = "daily"
+                elif path_str == "/weekly.json":
+                    period = "weekly"
+                else:
+                    period = "realtime"
+
+                if phase[0] == "gen1":
+                    counts = {"realtime": 3, "daily": 4, "weekly": 5}
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/json"},
+                        stream=Chunks(
+                            json.dumps(snapshot(period, count=counts[period], now=now[0])).encode()
+                        ),
+                    )
+
+                # gen3 responses
+                if period == "daily":
+                    daily_started.set()
+                    await daily_release.wait()
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/json"},
+                        stream=Chunks(
+                            json.dumps(snapshot("daily", count=8, now=now[0] + 30)).encode()
+                        ),
+                    )
+                gen3_counts = {"realtime": 7, "weekly": 9}
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "application/json"},
+                    stream=Chunks(
+                        json.dumps(
+                            snapshot(period, count=gen3_counts[period], now=now[0] + 30)
+                        ).encode()
+                    ),
+                )
+
+            hotlists = HotlistService(
+                engine=app.state.engine,
+                clock=lambda: now[0],
+                transport=httpx.MockTransport(handler),
+            )
+            hotlists.bind_loop(asyncio.get_running_loop())
+            orig_hotlists = app.state.hotlists
+            app.state.hotlists = hotlists
+            try:
+                rt_key = ("nodeseek", "bimg", "realtime")
+                daily_key = ("nodeseek", "bimg", "daily")
+                weekly_key = ("nodeseek", "bimg", "weekly")
+
+                # 1. Populate loaded in-memory hotlist caches across all three periods (gen=1).
+                for period, expected_count in (("realtime", 3), ("daily", 4), ("weekly", 5)):
+                    out = await hotlists.get("nodeseek", period)
+                    assert len(out["items"]) == expected_count
+                assert hotlists.site_generations.get("nodeseek", 1) == 1
+                assert {rt_key, daily_key, weekly_key} <= set(hotlists.cache)
+                assert {rt_key, daily_key, weekly_key} <= set(hotlists.loaded)
+                assert {rt_key, daily_key, weekly_key} <= set(hotlists.started)
+
+                # 2. Option B full deletion commits DB (gen=2); cleanup callback is delayed.
+                preview = remove_preview(app.state.engine, "nodeseek", at=now[0] + 5)
+                removed = remove_website_data(
+                    app.state.engine,
+                    "nodeseek",
+                    delete_data=True,
+                    confirmation=preview["confirmation"],
+                    at=now[0] + 5,
+                )
+                assert removed["hotlist_generation"] == 2
+
+                # 3. Concurrently re-add nodeseek (gen=3); its gen-3 callback executes FIRST!
+                readd = await asyncio.to_thread(
+                    client.post, "/api/manage/websites", json={"adapter_id": "nodeseek"}
+                )
+                assert readd.status_code == 201
+                await asyncio.sleep(0)
+                assert hotlists.site_generations["nodeseek"] == 3
+
+                # 4. In gen=3 (before delayed gen-2 delete callback arrives):
+                #    - realtime completes a valid gen-3 refresh (7 items)
+                #    - daily has an IN-FLIGHT gen-3 task while still holding old gen-1 cache
+                #    - weekly has NOT refreshed yet (still holds old gen-1 cache/loaded/started)
+                phase[0] = "gen3"
+                now[0] += 30
+
+                _, _, rt_task, _ = await hotlists._ensure("nodeseek", "realtime")
+                assert rt_task is not None
+                await rt_task
+                assert len(hotlists.cache[rt_key]["items"]) == 7
+                assert hotlists.states[rt_key]["pending_verify"] is False
+
+                _, _, daily_task, _ = await hotlists._ensure("nodeseek", "daily")
+                assert daily_task is not None
+                await asyncio.wait_for(daily_started.wait(), timeout=3)
+                assert daily_key in hotlists.cache and len(hotlists.cache[daily_key]["items"]) == 4
+
+                # 5. Now the delayed Option B delete callback (gen=2, clear_cache=True) arrives!
+                await hotlists.reset_site_async(
+                    "nodeseek",
+                    state_generation=removed["hotlist_generation"],
+                    clear_cache=True,
+                )
+
+                # Generation must NOT downgrade.
+                assert hotlists.site_generations["nodeseek"] == 3
+
+                # Untouched old gen-1 cache MUST be purged (cleanup not lost to OOO callback).
+                assert weekly_key not in hotlists.cache, "Stale deleted weekly cache survived OOO!"
+                assert weekly_key not in hotlists.loaded
+                assert weekly_key not in hotlists.started
+
+                # Valid gen-3 cache & state for realtime MUST be preserved.
+                assert rt_key in hotlists.cache and len(hotlists.cache[rt_key]["items"]) == 7
+                assert rt_key in hotlists.started
+                assert hotlists.states[rt_key]["state_generation"] == 3
+                assert hotlists.states[rt_key]["pending_verify"] is False
+
+                # In-flight gen-3 daily task & gen-3 state MUST NOT be cancelled/deleted,
+                # while its stale gen-1 cache MUST be purged.
+                assert daily_key not in hotlists.cache, "Stale gen-1 daily cache survived OOO!"
+                assert not daily_task.cancelled() and not daily_task.done()
+                assert hotlists.pending.get(daily_key) is daily_task
+                assert daily_key in hotlists.states
+                assert hotlists.states[daily_key]["state_generation"] == 3
+
+                # Releasing the in-flight gen-3 daily task persists fresh gen-3 data (8 items).
+                daily_release.set()
+                await daily_task
+                assert daily_key in hotlists.cache and len(hotlists.cache[daily_key]["items"]) == 8
+                with Session(app.state.engine) as session:
+                    row = session.get(HotlistSnapshot, daily_key)
+                    assert row is not None and len(row.items) == 8
+
+                # Reading weekly now fetches fresh gen-3 data (9 items), not deleted gen-1.
+                weekly_out = await hotlists.get("nodeseek", "weekly")
+                assert len(weekly_out["items"]) == 9
+                with Session(app.state.engine) as session:
+                    row = session.get(HotlistSnapshot, weekly_key)
+                    assert row is not None and len(row.items) == 9
+
+                # A duplicate late delete callback must remain a safe no-op for gen-3 caches.
+                await hotlists.reset_site_async(
+                    "nodeseek",
+                    state_generation=removed["hotlist_generation"],
+                    clear_cache=True,
+                )
+                assert len(hotlists.cache[rt_key]["items"]) == 7
+                assert len(hotlists.cache[daily_key]["items"]) == 8
+                assert len(hotlists.cache[weekly_key]["items"]) == 9
+            finally:
+                daily_release.set()
+                app.state.hotlists = orig_hotlists
+                await hotlists.aclose()
+
+        asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# H06: Manual connection tests vs background collection request budget parity
+# ---------------------------------------------------------------------------
+
+
+def test_h06_manual_tests_and_background_request_budget_consistency(tmp_path):
+    """Unify manual RSS/hotlist probes and background RSS/hotlist budget for 429/Retry-After."""
+    app = create_app(Settings(data_dir=tmp_path), runtime_factory=PassiveRuntime)
+    now = [4_000_000.0]
+    with TestClient(app) as client:
+        authenticate(client)
+        _install_site(client, "linuxdo", enabled=True)
+
+        async def scenario():
+            calls: list[str] = []
+            mode = ["ok"]
+
+            def handler(request):
+                calls.append(str(request.url))
+                if mode[0] == "429_no_header":
+                    return httpx.Response(429)
+                if mode[0] == "503_retry_after":
+                    return httpx.Response(503, headers={"Retry-After": "180"})
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "application/rss+xml"},
+                    stream=Chunks(linuxdo_rss(7101, 7102)),
+                )
+
+            budget = WebsiteRequestBudget(app.state.engine, clock=lambda: now[0])
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as http_client:
+                runner = SourceRunner(
+                    app.state.engine,
+                    RssCollector(http_client, request_budget=budget, website_id="linuxdo"),
+                    source_id="linuxdo-rss",
+                    clock=lambda: now[0],
+                )
+                hotlists = HotlistService(
+                    engine=app.state.engine,
+                    clock=lambda: now[0],
+                    transport=transport,
+                    request_budget=budget,
+                )
+                try:
+                    # --- Part A: Idle/expired manual state matches auto/auxiliary (code=None) ---
+                    with Session(app.state.engine) as session:
+                        for kwargs in (
+                            {},
+                            {"auxiliary": True},
+                            {"manual": True},
+                            {"manual": True, "auxiliary": True},
+                        ):
+                            detail = request_state_detail(session, "linuxdo", now[0], **kwargs)
+                            assert detail["code"] is None, f"Unexpected idle code for {kwargs}"
+                            assert detail["reason"] is None
+
+                    # --- Part B: HTTP 429 WITHOUT Retry-After blocks ALL 4 paths uniformly ---
+                    # Record 2nd 429 so rate_limit_until = now + 120 (> 60s manual quota).
+                    budget.failed(SourceFailure("http_429"), now[0] - 70)
+                    budget.failed(SourceFailure("http_429"), now[0])
+                    expected_429_until = now[0] + 120
+
+                    with Session(app.state.engine) as session:
+                        for kwargs in (
+                            {},
+                            {"auxiliary": True},
+                            {"manual": True},
+                            {"manual": True, "auxiliary": True},
+                        ):
+                            detail = request_state_detail(session, "linuxdo", now[0], **kwargs)
+                            assert detail["until"] == expected_429_until, f"Mismatch for {kwargs}"
+                            assert detail["reason"] == "rate_limit", f"Mismatch for {kwargs}"
+                            assert detail["code"] == "http_429", f"Mismatch for {kwargs}"
+                            assert detail["site_limit_until"] == expected_429_until
+                            assert detail["site_limit_reason"] == "rate_limit"
+
+                    # 1) Background RSS blocked
+                    assert (await runner.run_once()).status == "backoff"
+                    # 2) Background hotlist deferred
+                    hl_key, _, hl_task, _ = await hotlists._ensure("linuxdo", "hot")
+                    assert hl_task is None
+                    assert hotlists.states[hl_key]["deferred"] is True
+                    assert hotlists.states[hl_key]["error_code"] == "http_429"
+                    assert hotlists.states[hl_key]["next_attempt_at"] == expected_429_until
+                    # 3) Manual RSS connection test blocked by 429 (NOT allowed to bypass!)
+                    with pytest.raises(source_probe.ProbeConflict) as rss_err:
+                        await source_probe.check(runner)
+                    assert rss_err.value.retry_after == 120
+                    assert "429" in str(rss_err.value)
+                    # 4) Manual hotlist connection test blocked by 429 (NOT allowed to bypass!)
+                    with pytest.raises(source_probe.ProbeConflict) as hl_err:
+                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_err.value.retry_after == 120
+                    assert "429" in str(hl_err.value)
+                    assert calls == [], "No network call allowed during active HTTP 429 limit"
+
+                    # Operations status & UI wait labels reflect 429 consistently on RSS & hotlist.
+                    ops = operations.status(
+                        app.state.engine,
+                        {
+                            "active": True,
+                            "status": "running",
+                            "code": None,
+                            "actors": {},
+                            "started_at": now[0],
+                        },
+                        hotlists.observation(),
+                        at=now[0],
+                    )
+                    ld_src = next(r for r in ops["sources"] if r["website_id"] == "linuxdo")
+                    assert ld_src["wait"]["reason"] == "rate_limit"
+                    assert ld_src["wait"]["label"] == "站点 429 限流"
+                    assert ld_src["schedule"]["label"] == "站点 429 限流"
+                    ld_hl = next(r for r in ops["hotlists"] if r["website_id"] == "linuxdo")
+                    assert ld_hl["wait"]["reason"] == "rate_limit"
+                    assert ld_hl["wait"]["site_limit_label"] == "站点 429 限流"
+                    hot_node = next(item for item in ld_hl["lists"] if item["period"] == "hot")
+                    assert hot_node["label"] == "站点 429 限流"
+
+                    # Resetting RSS and hotlist MUST preserve active 429 limit across all 4 paths.
+                    with write_session(app.state.engine) as session:
+                        reset_source_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
+                        reset_hotlist_cycle(session, "linuxdo", reason="manual_reset", at=now[0])
+                    with pytest.raises(source_probe.ProbeConflict) as rss_err_after_reset:
+                        await source_probe.check(runner)
+                    assert rss_err_after_reset.value.retry_after == 120
+                    with pytest.raises(source_probe.ProbeConflict) as hl_err_after_reset:
+                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_err_after_reset.value.retry_after == 120
+
+                    # --- Part C: Auxiliary hotlist 503 + Retry-After honors Retry-After globally
+                    #     without polluting RSS engine_backoff ---
+                    now[0] += 130
+                    mode[0] = "503_retry_after"
+                    hl_503 = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_503["status"] == "failure" and hl_503["code"] == "http_503"
+                    assert hl_503["next_attempt_at"] == now[0] + 180
+                    assert hl_503["wait_reason"] == "server_retry_after"
+                    assert hl_503["wait_label"] == "服务端 Retry-After"
+
+                    with Session(app.state.engine) as session:
+                        row = session.get(WebsiteRequestState, "linuxdo")
+                        assert row.retry_after_until == now[0] + 180
+                        assert row.engine_backoff_until == 0, (
+                            "Auxiliary hotlist 503 + Retry-After must not pollute engine_backoff!"
+                        )
+                        for kwargs in (
+                            {},
+                            {"auxiliary": True},
+                            {"manual": True},
+                            {"manual": True, "auxiliary": True},
+                        ):
+                            detail = request_state_detail(session, "linuxdo", now[0], **kwargs)
+                            assert detail["until"] == now[0] + 180
+                            assert detail["reason"] == "server_retry_after"
+
+                    with pytest.raises(source_probe.ProbeConflict) as rss_ra:
+                        await source_probe.check(runner)
+                    assert rss_ra.value.retry_after == 180 and "来源要求" in str(rss_ra.value)
+                    with pytest.raises(source_probe.ProbeConflict) as hl_ra:
+                        await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_ra.value.retry_after == 180 and "来源要求" in str(hl_ra.value)
+
+                    # --- Part D: Local engine_backoff vs site_cooldown safety boundaries ---
+                    now[0] += 200
+                    mode[0] = "ok"
+                    # D1: RSS engine-local fault (cdp_connect_failed) -> NOT a site limit;
+                    #     does NOT block background hotlist or manual RSS/hotlist tests.
+                    budget.failed(
+                        SourceFailure("cdp_connect_failed", engine=ENGINE_CLOAKBROWSER),
+                        now[0],
+                        engine_id=ENGINE_CLOAKBROWSER,
+                    )
+                    with Session(app.state.engine) as session:
+                        rss_wait = request_state_detail(session, "linuxdo", now[0])
+                        hl_wait = request_state_detail(session, "linuxdo", now[0], auxiliary=True)
+                        man_wait = request_state_detail(session, "linuxdo", now[0], manual=True)
+                        assert rss_wait["reason"] == "engine_backoff"
+                        assert rss_wait["site_limit_until"] == 0.0
+                        assert hl_wait["until"] <= now[0] and hl_wait["reason"] is None
+                        assert man_wait["until"] <= now[0] and man_wait["reason"] is None
+                        assert man_wait["engine_backoff_until"] == 0.0
+
+                    # Manual hotlist test succeeds during RSS engine_backoff (isolated).
+                    hl_ok = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_ok["status"] == "success"
+                    assert hl_ok["wait_reason"] == "manual_cooldown"
+                    assert hl_ok["wait_label"] == "手动测试冷却"
+                    # RSS engine_backoff remains intact after auxiliary hotlist test.
+                    with Session(app.state.engine) as session:
+                        assert (
+                            session.get(WebsiteRequestState, "linuxdo").engine_backoff_until
+                            > now[0]
+                        )
+
+                    # D2: access_challenge (site_cooldown) blocks auto RSS & auto hotlist (300s),
+                    #     while preserving the 60s manual verification boundary!
+                    now[0] += 70
+                    budget.failed(SourceFailure("access_challenge"), now[0])
+                    with Session(app.state.engine) as session:
+                        auto_rss = request_state_detail(session, "linuxdo", now[0])
+                        auto_hl = request_state_detail(session, "linuxdo", now[0], auxiliary=True)
+                        man_view = request_state_detail(session, "linuxdo", now[0], manual=True)
+                        assert auto_rss["reason"] == "site_cooldown"
+                        assert auto_hl["reason"] == "site_cooldown"
+                        assert man_view["until"] <= now[0] and man_view["reason"] is None
+                        assert man_view["site_limit_until"] == now[0] + 300
+                        assert man_view["site_limit_reason"] == "site_cooldown"
+
+                    # Manual hotlist test can verify recovery after 60s manual cooldown,
+                    # without clearing RSS's automatic site_cooldown.
+                    hl_probe_ok = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_probe_ok["status"] == "success"
+                    with Session(app.state.engine) as session:
+                        assert (
+                            session.get(WebsiteRequestState, "linuxdo").site_cooldown_until
+                            == now[0] + 300
+                        )
+
+                    # After 60s manual cooldown, manual RSS test can verify recovery and clear it.
+                    now[0] += 60
+                    rss_probe_ok = await source_probe.check(runner)
+                    assert rss_probe_ok["status"] == "success"
+                    assert rss_probe_ok["wait_reason"] == "manual_cooldown"
+                    assert rss_probe_ok["wait_label"] == "手动测试冷却"
+                    with Session(app.state.engine) as session:
+                        assert session.get(WebsiteRequestState, "linuxdo").site_cooldown_until == 0
+
+                    # --- Part E: Manual hotlist 429 without Retry-After blocks all 4 paths ---
+                    now[0] += 70
+                    budget.failed(SourceFailure("http_429"), now[0] - 65)
+                    mode[0] = "429_no_header"
+                    hl_429 = await hotlist_probe.check_hotlist(hotlists, "linuxdo", "hot")
+                    assert hl_429["status"] == "failure" and hl_429["code"] == "http_429"
+                    assert hl_429["next_attempt_at"] == now[0] + 120
+                    assert hl_429["wait_reason"] == "rate_limit"
+                    assert hl_429["wait_label"] == "站点 429 限流"
+
+                    # Immediate manual RSS test waits full 120s (429), not 60s manual quota.
+                    with pytest.raises(source_probe.ProbeConflict) as rss_after_hl_429:
+                        await source_probe.check(runner)
+                    assert rss_after_hl_429.value.retry_after == 120
+                    assert "429" in str(rss_after_hl_429.value)
+                    # Background RSS & hotlist are also blocked until now + 120.
+                    with pytest.raises(SourceDeferred) as bg_rss_429:
+                        async with budget.request("linuxdo"):
+                            pass
+                    assert bg_rss_429.value.next_attempt_at == now[0] + 120
+                    assert bg_rss_429.value.code == "http_429"
+                    with pytest.raises(SourceDeferred) as bg_hl_429:
+                        async with budget.request("linuxdo", auxiliary=True):
+                            pass
+                    assert bg_hl_429.value.next_attempt_at == now[0] + 120
+                    assert bg_hl_429.value.code == "http_429"
+                finally:
+                    await hotlists.aclose()
 
         asyncio.run(scenario())

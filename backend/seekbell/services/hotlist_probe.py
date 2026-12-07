@@ -35,7 +35,11 @@ from seekbell.services.request_budget import (
     request_state,
 )
 from seekbell.services.runtime_state import get_hotlist_runtime_state, hotlist_cycle_matches
-from seekbell.services.source_probe import TEST_COOLDOWN_SECONDS, ProbeConflict
+from seekbell.services.source_probe import (
+    TEST_COOLDOWN_SECONDS,
+    ProbeConflict,
+    _linuxdo_manual_wait,
+)
 from seekbell.sites.hotlists import HOTLIST_SOURCES
 
 PERIOD_LABELS = {"realtime": "实时", "hot": "热门", "daily": "每日", "weekly": "每周"}
@@ -54,6 +58,7 @@ def hotlist_probe_view(
     effective_configured_engine_id: str,
     runtime_state: HotlistRuntimeState | None = None,
     engine_available: bool = True,
+    wait: dict | None = None,
 ) -> dict | None:
     if probe is None:
         return None
@@ -105,18 +110,18 @@ def hotlist_probe_view(
         "state_generation": probe_gen,
         "current_generation": current_gen,
         "is_current_cycle": is_current_cycle,
+        "wait_reason": wait["reason"] if wait else None,
+        "wait_label": wait["label"] if wait else None,
+        "wait_code": wait["code"] if wait else None,
+        "site_limit_until": wait["site_limit_until"] if wait else None,
+        "site_limit_reason": wait["site_limit_reason"] if wait else None,
+        "site_limit_label": wait["site_limit_label"] if wait else None,
     }
 
 
 def _next_hotlist_test_at(session: Session, website_id: str, probe: HotlistProbe | None, at: float):
     if website_id == "linuxdo":
-        own = (
-            (probe.finished_at if probe.finished_at is not None else probe.started_at)
-            + (MANUAL_RETRY_GAP if probe.status in ("success", "failure") else REQUEST_GAP)
-            if probe is not None
-            else 0
-        )
-        return max(own, request_state(session, "linuxdo", at, manual=True)[0])
+        return _linuxdo_manual_wait(session, probe, at)["until"]
     if probe is None:
         return 0
     return max(
@@ -126,13 +131,16 @@ def _next_hotlist_test_at(session: Session, website_id: str, probe: HotlistProbe
     )
 
 
-def get_hotlist_probe(engine, website_id: str, period: str | None = None) -> dict | None:
+def get_hotlist_probe(
+    engine, website_id: str, period: str | None = None, *, at: float | None = None
+) -> dict | None:
     source = HOTLIST_SOURCES.get(website_id)
     if source is None:
         raise ProbeConflict("该网站未提供社区热榜。")
     target_period = period or source.default_period
     if target_period not in source.endpoints:
         raise ValueError("不支持的热榜周期。")
+    now = time.time() if at is None else at
     with Session(engine) as session:
         if session.get(WebsiteInstallation, website_id) is None:
             raise ProbeConflict("请先添加内置网站。")
@@ -142,6 +150,7 @@ def get_hotlist_probe(engine, website_id: str, period: str | None = None) -> dic
         rt = session.get(HotlistRuntimeState, website_id)
         hotlist_id, effective_id = resolve_hotlist_engine(session, website_id)
         snap = snapshot_engine(session, effective_id)
+        wait = _linuxdo_manual_wait(session, probe, now) if website_id == "linuxdo" else None
         result = hotlist_probe_view(
             probe,
             website_id=website_id,
@@ -150,10 +159,13 @@ def get_hotlist_probe(engine, website_id: str, period: str | None = None) -> dic
             effective_configured_engine_id=effective_id,
             runtime_state=rt,
             engine_available=snap.available,
+            wait=wait,
         )
         if result:
-            result["next_attempt_at"] = _next_hotlist_test_at(
-                session, website_id, probe, time.time()
+            result["next_attempt_at"] = (
+                wait["until"]
+                if wait is not None
+                else _next_hotlist_test_at(session, website_id, probe, now)
             )
         return result
 
@@ -173,19 +185,14 @@ def reserve(engine, website_id: str, period: str, at: float):
             delay = next_at - at
             reason = "热榜连接测试操作过于频繁"
             if website_id == "linuxdo":
-                _, code = request_state(session, "linuxdo", at, manual=True)
-                recent_probe = (
-                    probe is not None
-                    and probe.status in ("success", "failure")
-                    and (probe.finished_at if probe.finished_at is not None else probe.started_at)
-                    + MANUAL_RETRY_GAP
-                    > at
-                )
+                wait = _linuxdo_manual_wait(session, probe, at)
                 reason = (
                     "来源要求稍后再试，热榜连接测试也需等待"
-                    if code == "server_retry_after"
+                    if wait["reason"] == "server_retry_after"
+                    else "来源请求受限（HTTP 429），热榜连接测试也需等待"
+                    if wait["reason"] == "rate_limit"
                     else "热榜连接测试每 60 秒最多一次"
-                    if code == "manual_cooldown" or recent_probe
+                    if wait["reason"] == "manual_cooldown"
                     else "正在等待同站请求间隔，请稍后重试"
                 )
             elif probe and probe.status == "failure" and probe.code:
@@ -298,6 +305,12 @@ def finish(
                 "state_generation": expected_generation,
                 "current_generation": current_gen,
                 "is_current_cycle": False,
+                "wait_reason": None,
+                "wait_label": None,
+                "wait_code": None,
+                "site_limit_until": None,
+                "site_limit_reason": None,
+                "site_limit_label": None,
             }
         linuxdo = website_id == "linuxdo"
         cooldown = MANUAL_RETRY_GAP if linuxdo else TEST_COOLDOWN_SECONDS
@@ -339,6 +352,7 @@ def finish(
                 )
         else:
             probe.status, probe.code, probe.item_count = "success", None, count
+        wait = _linuxdo_manual_wait(session, probe, at) if linuxdo else None
         return hotlist_probe_view(
             probe,
             website_id=website_id,
@@ -347,6 +361,7 @@ def finish(
             effective_configured_engine_id=effective_id,
             runtime_state=rt,
             engine_available=snap.available,
+            wait=wait,
         )
 
 
@@ -407,6 +422,12 @@ def finish_deferred(
                 "state_generation": expected_generation,
                 "current_generation": current_gen,
                 "is_current_cycle": False,
+                "wait_reason": None,
+                "wait_label": None,
+                "wait_code": None,
+                "site_limit_until": None,
+                "site_limit_reason": None,
+                "site_limit_label": None,
             }
         probe.finished_at = at
         probe.next_attempt_at = error.next_attempt_at
@@ -417,11 +438,10 @@ def finish_deferred(
             probe.engine_id = engine_id
         if duration_ms is not None:
             probe.duration_ms = duration_ms
+        wait = None
         if website_id == "linuxdo":
-            probe.next_attempt_at = max(
-                probe.next_attempt_at,
-                _next_hotlist_test_at(session, website_id, probe, at),
-            )
+            wait = _linuxdo_manual_wait(session, probe, at)
+            probe.next_attempt_at = max(probe.next_attempt_at, wait["until"])
         return hotlist_probe_view(
             probe,
             website_id=website_id,
@@ -430,6 +450,7 @@ def finish_deferred(
             effective_configured_engine_id=effective_id,
             runtime_state=rt,
             engine_available=snap.available,
+            wait=wait,
         )
 
 

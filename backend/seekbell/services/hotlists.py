@@ -97,7 +97,10 @@ class HotlistService:
         self.engine_manager = engine_manager
         self.cache, self.states, self.pending, self.started = {}, {}, {}, {}
         self.pending_generations: dict[tuple, int] = {}
+        self.cache_generations: dict[tuple, int] = {}
         self.loaded = set()
+        self.loaded_generations: dict[tuple, int] = {}
+        self.started_generations: dict[tuple, int] = {}
         self.site_generations: dict[str, int] = {}
         self._applied_reset_generations: dict[str, int] = {}
         self._applied_purge_generations: dict[str, int] = {}
@@ -146,6 +149,36 @@ class HotlistService:
         # Fallback for unit tests calling wake() before any loop has run.
         self._wake_on_loop(nudge)
 
+    def _purge_site_entries(self, website_id: str, *, max_generation: int | None) -> bool:
+        """Purge stale cache/loaded/started/state entries at or below `max_generation`."""
+        purged = False
+        for key, st in list(self.states.items()):
+            if key[0] != website_id:
+                continue
+            st_gen = int(st.get("state_generation", 1))
+            if max_generation is None or st_gen <= max_generation:
+                del self.states[key]
+                purged = True
+        for key in [k for k in self.cache if k[0] == website_id]:
+            cache_gen = self.cache_generations.get(key, 1)
+            if max_generation is None or cache_gen <= max_generation:
+                del self.cache[key]
+                self.cache_generations.pop(key, None)
+                purged = True
+        for key in [k for k in self.loaded if k[0] == website_id]:
+            loaded_gen = self.loaded_generations.get(key, 1)
+            if max_generation is None or loaded_gen <= max_generation:
+                self.loaded.discard(key)
+                self.loaded_generations.pop(key, None)
+                purged = True
+        for key in [k for k in self.started if k[0] == website_id]:
+            started_gen = self.started_generations.get(key, 1)
+            if max_generation is None or started_gen <= max_generation:
+                del self.started[key]
+                self.started_generations.pop(key, None)
+                purged = True
+        return purged
+
     def _reset_site_on_loop(
         self,
         website_id: str,
@@ -160,7 +193,9 @@ class HotlistService:
         if state_generation is not None:
             target_gen = int(state_generation)
             if target_gen < prev_gen:
-                # Out-of-order stale callback: never downgrade generation or cancel newer work.
+                # Out-of-order stale callback: never downgrade generation or cancel newer work,
+                # but still honor Option B full-removal cleanup for stale <= target_gen entries
+                # so concurrent re-add cannot leave deleted pre-removal cache behind.
                 for key, task in list(self.pending.items()):
                     if key[0] != website_id:
                         continue
@@ -170,6 +205,11 @@ class HotlistService:
                         cancelled.append(task)
                         del self.pending[key]
                         self.pending_generations.pop(key, None)
+                if clear_cache and self._applied_purge_generations.get(website_id, 0) < target_gen:
+                    self._applied_purge_generations[website_id] = target_gen
+                    purged = self._purge_site_entries(website_id, max_generation=target_gen)
+                    if purged or cancelled:
+                        self._wake_on_loop(nudge=nudge)
                 return cancelled
 
             already_reset = self._applied_reset_generations.get(website_id, 0) >= target_gen
@@ -202,37 +242,30 @@ class HotlistService:
                     del self.pending[key]
                     self.pending_generations.pop(key, None)
 
-            for key, st in list(self.states.items()):
-                if key[0] != website_id:
-                    continue
-                st_gen = int(st.get("state_generation", 1))
-                if clear_cache:
-                    if st_gen <= next_gen:
-                        del self.states[key]
-                elif st_gen < next_gen:
-                    st.update(
-                        next_attempt_at=0,
-                        failures=0,
-                        error_code=None,
-                        config_blocked_code=None,
-                        deferred=False,
-                        last_engine_id=None,
-                        engine_id=None,
-                        http_status=None,
-                        duration_ms=None,
-                        connect_ms=None,
-                        page_ms=None,
-                        item_count=None,
-                        state_generation=next_gen,
-                        pending_verify=True,
-                    )
             if clear_cache:
-                for key in [k for k in self.cache if k[0] == website_id]:
-                    del self.cache[key]
-                for key in [k for k in self.loaded if k[0] == website_id]:
-                    self.loaded.discard(key)
-                for key in [k for k in self.started if k[0] == website_id]:
-                    del self.started[key]
+                self._purge_site_entries(website_id, max_generation=next_gen)
+            else:
+                for key, st in list(self.states.items()):
+                    if key[0] != website_id:
+                        continue
+                    st_gen = int(st.get("state_generation", 1))
+                    if st_gen < next_gen:
+                        st.update(
+                            next_attempt_at=0,
+                            failures=0,
+                            error_code=None,
+                            config_blocked_code=None,
+                            deferred=False,
+                            last_engine_id=None,
+                            engine_id=None,
+                            http_status=None,
+                            duration_ms=None,
+                            connect_ms=None,
+                            page_ms=None,
+                            item_count=None,
+                            state_generation=next_gen,
+                            pending_verify=True,
+                        )
             self._wake_on_loop(nudge=nudge)
             return cancelled
 
@@ -247,12 +280,12 @@ class HotlistService:
                 cancelled.append(task)
                 del self.pending[key]
                 self.pending_generations.pop(key, None)
-        for key, st in list(self.states.items()):
-            if key[0] != website_id:
-                continue
-            if clear_cache:
-                del self.states[key]
-            else:
+        if clear_cache:
+            self._purge_site_entries(website_id, max_generation=None)
+        else:
+            for key, st in list(self.states.items()):
+                if key[0] != website_id:
+                    continue
                 st.update(
                     next_attempt_at=0,
                     failures=0,
@@ -269,13 +302,6 @@ class HotlistService:
                     state_generation=next_gen,
                     pending_verify=True,
                 )
-        if clear_cache:
-            for key in [k for k in self.cache if k[0] == website_id]:
-                del self.cache[key]
-            for key in [k for k in self.loaded if k[0] == website_id]:
-                self.loaded.discard(key)
-            for key in [k for k in self.started if k[0] == website_id]:
-                del self.started[key]
         self._wake_on_loop(nudge=nudge)
         return cancelled
 
@@ -617,6 +643,9 @@ class HotlistService:
             if self.states.get(key) is not state:
                 return
             self.cache[key] = snapshot
+            self.cache_generations[key] = expected_generation
+            self.loaded.add(key)
+            self.loaded_generations[key] = expected_generation
             state.update(
                 next_attempt_at=0,
                 failures=0,
@@ -785,13 +814,16 @@ class HotlistService:
                 and self.site_generations.get(website_id, 1) == load_gen
             ):
                 self.loaded.add(key)
-                if stored:
-                    self.cache.setdefault(key, stored)
+                self.loaded_generations[key] = load_gen
+                if stored and key not in self.cache:
+                    self.cache[key] = stored
+                    self.cache_generations[key] = load_gen
         if self.closed:
             raise RuntimeError("Hotlist service is closed")
         oldest = self.clock() - source.snapshot_max_age(period)
         if key in self.cache and self.cache[key]["fetched_at"] < oldest:
             del self.cache[key]
+            self.cache_generations.pop(key, None)
 
         # Re-read authoritative in-memory generation after any await points above.
         current_gen = self.site_generations.get(website_id, current_gen)
@@ -954,6 +986,7 @@ class HotlistService:
                     )
                     self.pending[key], self.started[key] = task, self.clock()
                     self.pending_generations[key] = current_gen
+                    self.started_generations[key] = current_gen
                     task.add_done_callback(lambda finished: self._finished(key, finished))
                     self._notify()
         if state != before:

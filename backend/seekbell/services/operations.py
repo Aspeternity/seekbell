@@ -43,7 +43,7 @@ from seekbell.services.fault_guide import (
 from seekbell.services.history import read_session
 from seekbell.services.hotlist_settings import configuration
 from seekbell.services.overview_preferences import hotlist_catalog
-from seekbell.services.request_budget import request_state_detail
+from seekbell.services.request_budget import WAIT_REASON_LABELS, request_state_detail
 from seekbell.services.source_probe import next_source_attempt, probe_backoff
 from seekbell.services.stalls import PREFIX as STALL_PREFIX
 from seekbell.services.stalls import stalled
@@ -83,16 +83,6 @@ def node(state, tone, label, detail=None, at=None):
 DASH = node("none", "none", "—")
 NO_RECORD = node("no_record", "none", "尚无记录")
 NO_INPUT = node("no_input", "none", "无新输入")
-
-
-WAIT_REASON_LABELS = {
-    "server_retry_after": "服务端 Retry-After",
-    "rate_limit": "站点 429 限流",
-    "site_cooldown": "站点访问冷却",
-    "engine_backoff": "引擎故障退避",
-    "manual_cooldown": "手动测试冷却",
-    "request_gap": "站点请求间隔",
-}
 
 
 def _schedule_node(
@@ -412,7 +402,16 @@ def _hotlist_node(
     if code == "browser_busy":
         return node("waiting", "wait", "浏览器繁忙", "下次", memory["next_attempt_at"])
     if memory["deferred"] or code in ("source_busy", "source_cooldown"):
-        return node("waiting", "wait", "共享退避", "下次", memory["next_attempt_at"])
+        wait_label = (
+            WAIT_REASON_LABELS["server_retry_after"]
+            if code == "server_retry_after"
+            else WAIT_REASON_LABELS["rate_limit"]
+            if code == "http_429"
+            else WAIT_REASON_LABELS["site_cooldown"]
+            if code in ("access_challenge", "http_403")
+            else "共享退避"
+        )
+        return node("waiting", "wait", wait_label, "下次", memory["next_attempt_at"])
     if memory["failures"] and code:
         if fetched is None:
             return node("failed", "fail", "刷新失败，暂无数据", code)

@@ -50,6 +50,15 @@ SITE_FAILURES = (
 # Signals that the origin limits this address as a whole, whichever path was read.
 ORIGIN_FAILURES = ("access_challenge", "http_429")
 
+WAIT_REASON_LABELS = {
+    "server_retry_after": "服务端 Retry-After",
+    "rate_limit": "站点 429 限流",
+    "site_cooldown": "站点访问冷却",
+    "engine_backoff": "引擎故障退避",
+    "manual_cooldown": "手动测试冷却",
+    "request_gap": "站点请求间隔",
+}
+
 
 def retry_delay(code, failures):
     if code in ("http_403", "access_challenge"):
@@ -73,6 +82,7 @@ def _sync_summary(row: WebsiteRequestState, now: float) -> None:
         row.rate_limit_failures if row.rate_limit_until > now else 0,
         row.site_cooldown_failures if row.site_cooldown_until > now else 0,
         row.engine_backoff_failures if row.engine_backoff_until > now else 0,
+        1 if row.retry_after_until > now else 0,
     )
     if row.blocked_until <= now:
         row.error_code = None
@@ -126,7 +136,12 @@ def request_state_detail(
     if row is None:
         return empty
 
-    site_limit_until = max(row.retry_after_until, row.rate_limit_until, row.site_cooldown_until)
+    legacy_rate_limit = row.blocked_until if row.error_code in RATE_LIMIT_FAILURES else 0.0
+    legacy_site_cooldown = row.blocked_until if row.error_code in SITE_ACCESS_FAILURES else 0.0
+    effective_rate_limit = max(row.rate_limit_until, legacy_rate_limit)
+    effective_site_cooldown = max(row.site_cooldown_until, legacy_site_cooldown)
+
+    site_limit_until = max(row.retry_after_until, effective_rate_limit, effective_site_cooldown)
     if site_limit_until <= now:
         site_limit_until = 0.0
         site_limit_reason = None
@@ -135,56 +150,80 @@ def request_state_detail(
         site_limit_reason = "server_retry_after"
         site_limit_code = (
             "http_429"
-            if row.rate_limit_until == site_limit_until
+            if effective_rate_limit == site_limit_until
             else row.site_cooldown_code
-            if row.site_cooldown_until == site_limit_until and row.site_cooldown_code
+            if effective_site_cooldown == site_limit_until and row.site_cooldown_code
+            else row.error_code
+            if row.error_code in (*RATE_LIMIT_FAILURES, *SITE_ACCESS_FAILURES)
             else "server_retry_after"
         )
-    elif row.rate_limit_until == site_limit_until and row.rate_limit_until > now:
+    elif effective_rate_limit == site_limit_until and effective_rate_limit > now:
         site_limit_reason = "rate_limit"
         site_limit_code = "http_429"
     else:
         site_limit_reason = "site_cooldown"
-        site_limit_code = row.site_cooldown_code or "access_challenge"
+        site_limit_code = (
+            row.site_cooldown_code
+            or (row.error_code if row.error_code in SITE_ACCESS_FAILURES else None)
+            or "access_challenge"
+        )
 
     if manual:
-        until = max(row.next_request_at, row.next_manual_at, row.retry_after_until)
-        if row.retry_after_until > now and row.retry_after_until == until:
-            code, reason = "server_retry_after", "server_retry_after"
-        elif row.next_manual_at > now:
-            code, reason = "manual_cooldown", "manual_cooldown"
-        else:
-            code = "source_cooldown"
-            reason = "request_gap" if row.next_request_at > now else None
-    elif auxiliary:
-        # Auxiliary (hotlist) requests share origin/site limits (gap, Retry-After, 429,
-        # site cooldown) but are isolated from RSS's engine-local failure backoff.
-        legacy_site_blocked = (
-            row.blocked_until
-            if row.error_code in (*RATE_LIMIT_FAILURES, *SITE_ACCESS_FAILURES)
-            else 0.0
-        )
+        # Manual connection checks use their own 60s quota so admins can verify recovery
+        # or newly switched engines during automatic site_cooldown/engine_backoff, while
+        # strictly honoring explicit Retry-After, HTTP 429 rate limits, and 2s pacing.
         until = max(
             row.next_request_at,
+            row.next_manual_at,
             row.retry_after_until,
-            row.rate_limit_until,
-            row.site_cooldown_until,
-            legacy_site_blocked,
+            effective_rate_limit,
         )
         if until <= now:
             code, reason = None, None
         elif row.retry_after_until == until and row.retry_after_until > now:
             reason = "server_retry_after"
-            code = row.error_code or "server_retry_after"
-        elif row.rate_limit_until == until and row.rate_limit_until > now:
+            code = "server_retry_after"
+        elif effective_rate_limit == until and effective_rate_limit > now:
             reason = "rate_limit"
             code = "http_429"
-        elif row.site_cooldown_until == until and row.site_cooldown_until > now:
+        elif row.next_manual_at == until and row.next_manual_at > now:
+            reason = "manual_cooldown"
+            code = "manual_cooldown"
+        else:
+            reason = "request_gap"
+            code = "source_cooldown"
+    elif auxiliary:
+        # Auxiliary (hotlist) requests share origin/site limits (gap, Retry-After, 429,
+        # site cooldown) but are isolated from RSS's engine-local failure backoff.
+        until = max(
+            row.next_request_at,
+            row.retry_after_until,
+            effective_rate_limit,
+            effective_site_cooldown,
+        )
+        if until <= now:
+            code, reason = None, None
+        elif row.retry_after_until == until and row.retry_after_until > now:
+            reason = "server_retry_after"
+            code = (
+                "http_429"
+                if effective_rate_limit == until
+                else row.site_cooldown_code
+                if effective_site_cooldown == until and row.site_cooldown_code
+                else row.error_code
+                if row.error_code in (*RATE_LIMIT_FAILURES, *SITE_ACCESS_FAILURES)
+                else "server_retry_after"
+            )
+        elif effective_rate_limit == until and effective_rate_limit > now:
+            reason = "rate_limit"
+            code = "http_429"
+        elif effective_site_cooldown == until and effective_site_cooldown > now:
             reason = "site_cooldown"
-            code = row.site_cooldown_code or row.error_code or "access_challenge"
-        elif legacy_site_blocked == until and legacy_site_blocked > now:
-            code = row.error_code
-            reason = "rate_limit" if code == "http_429" else "site_cooldown"
+            code = (
+                row.site_cooldown_code
+                or (row.error_code if row.error_code in SITE_ACCESS_FAILURES else None)
+                or "access_challenge"
+            )
         else:
             reason = "request_gap"
             code = row.error_code if row.error_code in ORIGIN_FAILURES else None
@@ -192,8 +231,8 @@ def request_state_detail(
         until = max(
             row.next_request_at,
             row.retry_after_until,
-            row.rate_limit_until,
-            row.site_cooldown_until,
+            effective_rate_limit,
+            effective_site_cooldown,
             row.engine_backoff_until,
             row.blocked_until,
         )
@@ -201,13 +240,25 @@ def request_state_detail(
             code, reason = None, None
         elif row.retry_after_until == until and row.retry_after_until > now:
             reason = "server_retry_after"
-            code = row.error_code or "server_retry_after"
-        elif row.rate_limit_until == until and row.rate_limit_until > now:
+            code = (
+                "http_429"
+                if effective_rate_limit == until
+                else row.site_cooldown_code
+                if effective_site_cooldown == until and row.site_cooldown_code
+                else row.engine_backoff_code
+                if row.engine_backoff_until == until and row.engine_backoff_code
+                else row.error_code or "server_retry_after"
+            )
+        elif effective_rate_limit == until and effective_rate_limit > now:
             reason = "rate_limit"
             code = "http_429"
-        elif row.site_cooldown_until == until and row.site_cooldown_until > now:
+        elif effective_site_cooldown == until and effective_site_cooldown > now:
             reason = "site_cooldown"
-            code = row.site_cooldown_code or row.error_code or "access_challenge"
+            code = (
+                row.site_cooldown_code
+                or (row.error_code if row.error_code in SITE_ACCESS_FAILURES else None)
+                or "access_challenge"
+            )
         elif row.engine_backoff_until == until and row.engine_backoff_until > now:
             reason = "engine_backoff"
             code = row.engine_backoff_code or row.error_code
@@ -232,11 +283,11 @@ def request_state_detail(
         "site_limit_reason": site_limit_reason,
         "site_limit_code": site_limit_code,
         "retry_after_until": row.retry_after_until if row.retry_after_until > now else 0.0,
-        "rate_limit_until": row.rate_limit_until if row.rate_limit_until > now else 0.0,
-        "site_cooldown_until": row.site_cooldown_until if row.site_cooldown_until > now else 0.0,
+        "rate_limit_until": effective_rate_limit if effective_rate_limit > now else 0.0,
+        "site_cooldown_until": (effective_site_cooldown if effective_site_cooldown > now else 0.0),
         "engine_backoff_until": (
             0.0
-            if auxiliary
+            if auxiliary or manual
             else (row.engine_backoff_until if row.engine_backoff_until > now else 0.0)
         ),
         "next_manual_at": row.next_manual_at if row.next_manual_at > now else 0.0,
@@ -408,6 +459,7 @@ class WebsiteRequestBudget:
                         error,
                         self.clock(),
                         engine_id=engine_id or error.engine,
+                        origin_only=auxiliary and error.code not in ORIGIN_FAILURES,
                         check_current=is_current,
                     )
                 raise
@@ -415,9 +467,11 @@ class WebsiteRequestBudget:
                 if not auxiliary:
                     await database_call(self.succeeded, check_current=is_current)
 
-    def view(self, website_id, *, auxiliary=False):
+    def view(self, website_id, *, manual=False, auxiliary=False):
         with Session(self.engine) as session:
-            return request_state(session, website_id, self.clock(), auxiliary=auxiliary)
+            return request_state(
+                session, website_id, self.clock(), manual=manual, auxiliary=auxiliary
+            )
 
     def view_detail(self, website_id, *, manual=False, auxiliary=False):
         with Session(self.engine) as session:

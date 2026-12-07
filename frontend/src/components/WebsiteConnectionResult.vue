@@ -64,6 +64,15 @@ const sourceLine = computed(() => {
     <p v-else-if="result.status === 'deferred' && result.code === 'browser_busy'">
       外置浏览器并发已满，{{ historical ? '当时' : '本次' }}连接测试已延后。
     </p>
+    <p v-else-if="result.status === 'deferred' && result.code === 'server_retry_after'">
+      来源要求稍后再试（Retry-After），{{ historical ? '当时' : '本次' }}连接测试已延后。
+    </p>
+    <p v-else-if="result.status === 'deferred' && result.code === 'http_429'">
+      来源请求受限（HTTP 429），{{ historical ? '当时' : '本次' }}连接测试已延后。
+    </p>
+    <p v-else-if="result.status === 'deferred' && result.code === 'manual_cooldown'">
+      手动连接测试每 60 秒最多一次，{{ historical ? '当时' : '本次' }}连接测试已延后。
+    </p>
     <p v-else-if="result.status === 'deferred'">
       {{ historical ? '当时' : '当前' }}来源正在处理其他请求或等待请求间隔。
     </p>
