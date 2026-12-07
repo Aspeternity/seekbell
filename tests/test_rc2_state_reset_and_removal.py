@@ -1223,3 +1223,126 @@ def test_owner_decisions_engine_switch_reset_option_b_and_uniform_2s_probes(tmp_
             assert session.get(SourceState, "nodeseek-rss").failures == 0
             ns_req = session.get(WebsiteRequestState, "nodeseek")
             assert ns_req.retry_after_until == pytest.approx(now[0] + 90, abs=1.0)
+
+
+def test_nodeseek_hotlist_retry_after_persists_isolated_across_restart_reset_and_removal(tmp_path):
+    """NodeSeek hotlist (api.bimg.eu.org) Retry-After persists on HotlistRuntimeState, stays
+    isolated from NodeSeek RSS (rss.nodeseek.com), and survives restart, engine switch,
+    manual hotlist reset, and Option B removal until expiration.
+    """
+    settings = Settings(data_dir=tmp_path)
+    app = create_app(settings, runtime_factory=PassiveRuntime)
+    now = [time.time()]
+    with TestClient(app) as client:
+        authenticate(client)
+        _install_site(client, "nodeseek", enabled=True, interval=10)
+        _enable_cloak(client)
+
+        async def scenario():
+            mode = ["429_ra"]
+            calls: list[str] = []
+
+            def handler(request: httpx.Request):
+                calls.append(request.url.path)
+                if mode[0] == "429_ra":
+                    return httpx.Response(429, headers={"Retry-After": "180"})
+                if mode[0] == "503_ra":
+                    return httpx.Response(503, headers={"Retry-After": "120"})
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "application/json"},
+                    stream=Chunks(json.dumps(snapshot("realtime", count=3, now=now[0])).encode()),
+                )
+
+            budget = WebsiteRequestBudget(app.state.engine, clock=lambda: now[0])
+            transport = httpx.MockTransport(handler)
+            hl1 = HotlistService(
+                engine=app.state.engine,
+                clock=lambda: now[0],
+                transport=transport,
+                request_budget=budget,
+            )
+            try:
+                # 1. Background NodeSeek hotlist refresh gets 429 + Retry-After: 180
+                await hl1.get("nodeseek", "realtime")
+                assert len(calls) == 1
+                with Session(app.state.engine) as session:
+                    rt = session.get(HotlistRuntimeState, "nodeseek")
+                    assert rt is not None
+                    assert rt.retry_after_until == pytest.approx(now[0] + 180, abs=1.0)
+                    assert rt.retry_after_code == "http_429"
+                    # NodeSeek RSS origin is completely isolated!
+                    assert session.get(WebsiteRequestState, "nodeseek") is None
+            finally:
+                await hl1.aclose()
+
+            # 2. Fresh HotlistService (restart) + manual probe on another period both honor it
+            hl2 = HotlistService(
+                engine=app.state.engine,
+                clock=lambda: now[0],
+                transport=transport,
+                request_budget=budget,
+            )
+            try:
+                calls.clear()
+                _, _, bg_task, _ = await hl2._ensure("nodeseek", "daily")
+                assert bg_task is None
+                assert calls == []
+                from seekbell.services.source_probe import ProbeConflict
+
+                with pytest.raises(ProbeConflict) as err_daily:
+                    await check_hotlist(hl2, "nodeseek", "daily")
+                assert err_daily.value.retry_after == 180
+                assert "来源要求" in str(err_daily.value)
+
+                # 3. Manual hotlist reset & engine switch preserve active Retry-After
+                reset_resp = client.post("/api/manage/operations/hotlists/nodeseek/reset")
+                assert reset_resp.status_code == 200
+                assert reset_resp.json()["site_cooldown_reason"] == "server_retry_after"
+                assert reset_resp.json()["site_cooldown_until"] == pytest.approx(
+                    now[0] + 180, abs=1.0
+                )
+
+                # 4. Option B remove-preview & deletion preserve hotlist Retry-After until expiry
+                preview = client.get("/api/manage/websites/nodeseek/remove-preview").json()
+                assert preview["site_cooldown_preserved"] is True
+                assert preview["site_cooldown_until"] == pytest.approx(now[0] + 180, abs=1.0)
+                purge = client.request(
+                    "DELETE",
+                    "/api/manage/websites/nodeseek",
+                    json={"delete_data": True, "confirmation": preview["confirmation"]},
+                )
+                assert purge.status_code == 200, purge.text
+                with Session(app.state.engine) as session:
+                    rt = session.get(HotlistRuntimeState, "nodeseek")
+                    assert rt.retry_after_until == pytest.approx(now[0] + 180, abs=1.0)
+
+                # Re-add NodeSeek: still blocked before expiry
+                _install_site(client, "nodeseek", enabled=True, interval=10)
+                with pytest.raises(ProbeConflict) as err_readd:
+                    await check_hotlist(hl2, "nodeseek", "realtime")
+                assert err_readd.value.retry_after == 180
+
+                # 5. After expiry, manual probe getting 503 + Retry-After: 120 persists it too
+                now[0] += 185
+                mode[0] = "503_ra"
+                res_503 = await check_hotlist(hl2, "nodeseek", "realtime")
+                assert res_503["status"] == "failure" and res_503["code"] == "http_503"
+                assert res_503["wait_reason"] == "server_retry_after"
+                with Session(app.state.engine) as session:
+                    rt = session.get(HotlistRuntimeState, "nodeseek")
+                    assert rt.retry_after_until == pytest.approx(now[0] + 120, abs=1.0)
+                    assert rt.retry_after_code == "http_503"
+
+                # 6. Once expired and background refresh succeeds, Retry-After clears cleanly
+                now[0] += 125
+                mode[0] = "ok"
+                await hl2.get("nodeseek", "realtime")
+                with Session(app.state.engine) as session:
+                    rt = session.get(HotlistRuntimeState, "nodeseek")
+                    assert rt.retry_after_until == 0
+                    assert rt.retry_after_code is None
+            finally:
+                await hl2.aclose()
+
+        asyncio.run(scenario())

@@ -35,6 +35,8 @@ def upgrade():
         sa.Column("state_generation", sa.Integer(), nullable=False, server_default="1"),
         sa.Column("state_reset_at", sa.Float(), nullable=True),
         sa.Column("state_reset_reason", sa.String(32), nullable=True),
+        sa.Column("retry_after_until", sa.Float(), nullable=False, server_default="0"),
+        sa.Column("retry_after_code", sa.String(80), nullable=True),
     )
     op.execute(
         "INSERT INTO hotlist_runtime_states(website_id, state_generation) "

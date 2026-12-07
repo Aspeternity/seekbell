@@ -1,5 +1,38 @@
 # 更新记录
 
+## 0.10.0-rc.2 — 2026-12-07
+
+> **预发布说明（Pre-release）**：本版本为 `v0.10.0` 多采集引擎第二候选版本（RC.2），仅发布 `0.10.0-rc.2` 双架构（AMD64 / ARM64）统一镜像标签，**不更新 `latest` 稳定版标签**。
+
+### 核心改进与修复（P0-01 至 P0-05）
+
+- **通用外置采集引擎完善（P0-01）**：
+  - **CloakBrowser（CDP）**：使用 `no_viewport=True` 保留外置浏览器原生视口与地区配置；放行正常公网子资源与子框架（取消 `service_workers="block"` 与资源类型白名单），在配置 `fetch_timeout` 总预算内完整支持正常浏览器生命周期（`load`/`networkidle`、同源跳转与异步 DOM 渲染，不因中间导航响应提前中止，跟踪 `seen_response_ids` 防止多跳回退）；严格保留私网/回环/CGNAT/云元数据/内部单标签主机 SSRF 拦截、主框架同源限制、弹窗自动关闭、1 MiB 响应体上限、总超时与资源清理。
+  - **FlareSolverr（HTTP API）**：先校验主 URL 同源，在 HTTP 200 下优先以提取到的有效 RSS/JSON 数据作为成功标准；为 HTTP 读超时预留 `maxTimeout + 2s` 序列化余量；无法提取有效数据时按 `cf-mitigated` / HTTP 状态 / 挑战正文 / 格式错误准确归类。
+  - 统一剥离 RSS/JSON UTF-8 BOM；兼容 Chromium 118+ `<div class="json-formatter-container"></div>` 空容器，并用 CDATA/嵌套感知扫描器修复 XML Viewer 解析。
+- **独立社区热榜连接测试与统一 2 秒防连点冷却（P0-02）**：
+  - 监控网站配置抽屉新增独立的**社区热榜连接测试**（`GET/POST /api/manage/websites/{key}/hotlist-connection-test`，表 `hotlist_probes`），支持解析「跟随新帖采集引擎」，复用正式抓取与解析链路且不污染正式热榜缓存或历史账本。
+  - 全站（NodeSeek、LINUX DO）新帖与热榜手动连接测试统一采用按站独立的 **2 秒本地防连点冷却**，仅遵守 2 秒本地冷却与服务端明确返回的 `Retry-After`，不受后台自动故障或无 `Retry-After` 的 429 退避阻塞；明确展示已保存引擎、未保存草稿提醒、外置服务连通状态、分阶段耗时与周期代次。
+- **运行周期隔离与结构化退避（P0-03）**：
+  - `source_states` 与新增 `hotlist_runtime_states` 持久化单调递增运行代次（`state_generation`），`WebsiteRequestBudget` 在同一写事务内原子校验代次并隔离过期在途任务；`HotlistService` 以数据库世代为权威、幂等处理并发与乱序回调（含完整删除后并发重加场景），切引擎或重置后保留旧缓存展示并立即安排新周期首次验证。
+  - 明确区分本地故障/调度退避与服务端显式 `Retry-After`；切换采集引擎、手工重置运行状态及完整删除网站均清除本模块本地故障与本地调度退避，仅独立保留服务端明确返回的 `Retry-After` 至到期（LINUX DO 共享同源 `WebsiteRequestState`，NodeSeek RSS 与热榜 `api.bimg.eu.org` 分别独立持久化在 `WebsiteRequestState` 与 `HotlistRuntimeState`）。
+  - 取消网站特定限制策略：LINUX DO 最小 RSS 采集间隔由 60 秒放宽至 **10 秒**（默认仍保持 60 秒）；取消 LINUX DO 每周热榜 60 秒错峰延迟（保留每周榜 7 天快照保留期与 HTTP/2 连接保活）。
+- **运行中心独立手工重置（P0-04）**：
+  - 新增 `POST /api/manage/operations/sources/{key}/reset` 与 `POST /api/manage/operations/hotlists/{key}/reset`，按网站分别清零新帖或热榜失败计数、清除本模块本地调度退避、归档当前活动故障（`phase='closed'`，不伪造恢复告警）并将状态置为待验证，保留历史数据、去重账本、基线与热榜缓存。
+- **双模式网站移除（P0-05）**：
+  - 新增 `GET /api/manage/websites/{key}/remove-preview` 并升级 `DELETE /api/manage/websites/{key}`：选项 A（仅移除网站）停采并归档故障、保留历史账本；选项 B（移除网站并删除相关业务数据）展示逐类数据明细、绑定 SHA-256 预览确认令牌与强制二次勾选确认，保护在途自动/手动/告警发送，并在单一事务内清理该站全部业务/诊断/热榜数据与本地调度记录（仅独立保留未过期 `Retry-After`），重加后重新建立基线。
+
+### 数据库迁移与升级/回退注意事项
+
+- 本版本包含数据库迁移 **`0025_runtime_state_cycles`**（新增 `hotlist_runtime_states`、`hotlist_probes`，为 `source_states`/`source_run_metrics`/`source_probes` 增加运行代次列，拆分 `website_request_states` 结构化退避列，扩展 `system_events` 支持 `closed` 归档）。
+- **升级前务必完整备份**：请先在 **系统设置 → 备份** 创建并下载完整备份（或停服备份 `/data` 数据卷）。
+- **不可直接回退挂载**：如需回退至 `0.10.0-rc.1`（schema `0024`）或更早镜像，**不能**直接挂载已升级到 `0025` 的数据卷，必须恢复对应的旧版本备份后再启动旧镜像。
+
+### 已知限制
+
+- **官方持证 CloakBrowser（`cloakserve`）尚未在持证环境中完成实机验收**（本地与 CI 已完成官方镜像源码核对、真实无头 Chromium CDP 集成测试与真实 `FlareSolverr 3.5.2` 容器受控联调）；请升级 `0.10.0-rc.2` 后在现有持证 Docker 环境中完成实机验收（步骤见 `docs/COLLECTION_ENGINES.md` 第 6 节）。
+- 维持单容器统一镜像形态，不包含 Chromium、Xvfb 或 GeoIP 数据库；P1/P2 功能不在本版本范围内。
+
 ## 0.10.0-rc.1 — 2026-12-07
 
 > **预发布说明（Pre-release）**：本版本为 `v0.10.0` 多采集引擎候选版本，仅发布 `0.10.0-rc.1` 双架构镜像标签，**不更新 `latest` 稳定版标签**。实机验收通过后再发布 `v0.10.0` 正式版并更新 `latest`。

@@ -33,6 +33,11 @@ from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
 from seekbell.services.hotlist_settings import configuration
+from seekbell.services.request_budget import (
+    clear_resolved_hotlist_retry_after,
+    record_hotlist_retry_after,
+    request_state,
+)
 from seekbell.services.runtime_state import hotlist_cycle_matches, is_hotlist_cycle_current
 from seekbell.sites.hotlists import HOTLIST_SOURCES, number, text
 from seekbell.sites.registry import BUILTIN_ADAPTERS
@@ -489,6 +494,10 @@ class HotlistService:
             row.source_updated_at = snapshot["source_updated_at"]
             row.engine_id = snapshot.get("engine_id") or ENGINE_HTTPX
             row.items = snapshot["items"]
+            if key[0] != "linuxdo":
+                clear_resolved_hotlist_retry_after(
+                    session, key[0], at=float(snapshot["fetched_at"])
+                )
             return True
 
     async def _fetch(
@@ -700,6 +709,14 @@ class HotlistService:
             code = "source_unavailable" if engine_id == ENGINE_HTTPX else "page_load_timeout"
         except (httpx.HTTPError, ValueError, OverflowError):
             pass
+        if retry_after and source.website_id != "linuxdo" and self.engine is not None:
+            await database_call(
+                self._persist_hotlist_retry_after,
+                source.website_id,
+                retry_after,
+                self.clock(),
+                code,
+            )
         if not await database_call(_check_current):
             return
         state["deferred"] = False
@@ -724,15 +741,26 @@ class HotlistService:
             min(300 if source.website_id == "linuxdo" else 600, 30 * 2 ** (state["failures"] - 1)),
             min(86400, retry_after or 0),
         )
-        if self.request_budget is not None:
+        if self.request_budget is not None or self.engine is not None:
             until, _ = await database_call(self._view_budget, source.website_id)
             state["next_attempt_at"] = max(state["next_attempt_at"], until)
 
+    def _persist_hotlist_retry_after(self, website_id, retry_after, now, code):
+        if self.engine is None:
+            return
+        with write_session(self.engine) as session:
+            record_hotlist_retry_after(session, website_id, retry_after, at=now, code=code)
+
     def _view_budget(self, website_id):
-        try:
-            return self.request_budget.view(website_id, auxiliary=True)
-        except TypeError:
-            return self.request_budget.view(website_id)
+        if self.request_budget is not None:
+            try:
+                return self.request_budget.view(website_id, auxiliary=True)
+            except TypeError:
+                return self.request_budget.view(website_id)
+        if self.engine is not None:
+            with Session(self.engine) as session:
+                return request_state(session, website_id, self.clock(), auxiliary=True)
+        return 0.0, None
 
     def _finished(self, key, task):
         if self.pending.get(key) is task:
@@ -944,9 +972,13 @@ class HotlistService:
         if task is None and self.clock() >= self._due(key, state, interval):
             until, code = 0, None
             paced = await self._stagger(website_id, period) if stagger else 0
-            if self.request_budget is not None:
+            if self.request_budget is not None or self.engine is not None:
                 until, code = await database_call(self._view_budget, website_id)
-                if website_id == "linuxdo" and self.request_budget.lock.locked():
+                if (
+                    website_id == "linuxdo"
+                    and self.request_budget is not None
+                    and self.request_budget.lock.locked()
+                ):
                     until = max(until, self.clock() + 2)
                     code = code or "source_busy"
             task = self.pending.get(key)

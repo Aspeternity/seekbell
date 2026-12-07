@@ -163,13 +163,15 @@ class SourceProbe(Base):
 
 
 class HotlistRuntimeState(Base):
-    """Persisted per-website hotlist runtime cycle generation."""
+    """Persisted per-website hotlist runtime cycle generation and origin Retry-After."""
 
     __tablename__ = "hotlist_runtime_states"
     website_id: Mapped[str] = mapped_column(ForeignKey("websites.id"), primary_key=True)
     state_generation: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     state_reset_at: Mapped[float | None] = mapped_column(Float)
     state_reset_reason: Mapped[str | None] = mapped_column(String(32))
+    retry_after_until: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    retry_after_code: Mapped[str | None] = mapped_column(String(80))
 
 
 class HotlistProbe(Base):

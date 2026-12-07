@@ -335,6 +335,8 @@ def remove_preview(
         )
         counts = _site_counts(session, website_id, source.id)
         wait = request_state_detail(session, website_id, at)
+        hl_wait = request_state_detail(session, website_id, at, auxiliary=True)
+        preserved_until = max(wait["retry_after_until"], hl_wait["retry_after_until"])
         return {
             "website_id": website_id,
             "name": website.name,
@@ -358,8 +360,8 @@ def remove_preview(
                     "seen_posts",
                 )
             ),
-            "site_cooldown_preserved": bool(wait["retry_after_until"] > at),
-            "site_cooldown_until": wait["retry_after_until"] or None,
+            "site_cooldown_preserved": bool(preserved_until > at),
+            "site_cooldown_until": preserved_until or None,
             "confirmation": _confirmation_token(
                 website_id, int(state.state_generation or 1), hl_gen, linked, counts
             ),
@@ -532,6 +534,9 @@ def remove_website_data(
         rt.state_generation = hl_gen + 1
         rt.state_reset_at = at
         rt.state_reset_reason = "website_removed"
+        if rt.retry_after_until <= at:
+            rt.retry_after_until = 0
+            rt.retry_after_code = None
 
         eng = session.get(WebsiteEngineSettings, website_id)
         if eng is not None:

@@ -539,7 +539,7 @@ wheels = [
 
 [[package]]
 name = "seekbell"
-version = "0.10.0rc1"
+version = "0.10.0rc2"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

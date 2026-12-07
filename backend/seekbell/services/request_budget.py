@@ -15,7 +15,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from seekbell.collectors.http import timeout_code
-from seekbell.db.models import WebsiteRequestState
+from seekbell.db.models import HotlistRuntimeState, WebsiteRequestState
 from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 
@@ -155,6 +155,51 @@ def clear_resolved_retry_after(session: Session, website_id: str, *, at: float) 
     _sync_summary(row, at)
 
 
+def record_hotlist_retry_after(
+    session: Session,
+    website_id: str,
+    retry_after: float | None,
+    *,
+    at: float,
+    code: str | None = None,
+) -> float:
+    """Persist explicit server Retry-After for a website's hotlist origin.
+
+    LINUX DO hotlists share the `linux.do` origin with RSS (`WebsiteRequestState`); other
+    websites whose hotlists use an independent origin (e.g. NodeSeek `api.bimg.eu.org`)
+    persist Retry-After on `HotlistRuntimeState` so RSS and hotlist limits stay isolated
+    while still surviving restarts, engine switches, manual resets, and website removal.
+    """
+    if not retry_after or retry_after <= 0:
+        return 0.0
+    if website_id == "linuxdo":
+        return record_retry_after(session, website_id, retry_after, at=at, code=code)
+    rt = session.get(HotlistRuntimeState, website_id)
+    if rt is None:
+        rt = HotlistRuntimeState(website_id=website_id, state_generation=1)
+        session.add(rt)
+        session.flush()
+    deadline = at + min(MAX_RETRY_AFTER, float(retry_after))
+    if deadline > rt.retry_after_until:
+        rt.retry_after_until = deadline
+        if code:
+            rt.retry_after_code = code
+    elif code and not rt.retry_after_code:
+        rt.retry_after_code = code
+    return rt.retry_after_until
+
+
+def clear_resolved_hotlist_retry_after(session: Session, website_id: str, *, at: float) -> None:
+    """Clear persisted non-shared hotlist Retry-After once a hotlist fetch succeeds."""
+    if website_id == "linuxdo":
+        return
+    rt = session.get(HotlistRuntimeState, website_id)
+    if rt is None:
+        return
+    rt.retry_after_until = 0
+    rt.retry_after_code = None
+
+
 def request_state_detail(
     session: Session, website_id: str, now: float, *, manual: bool = False, auxiliary: bool = False
 ):
@@ -173,10 +218,24 @@ def request_state_detail(
         "next_manual_at": 0.0,
         "next_request_at": 0.0,
     }
-    # Auxiliary (hotlist) shares origin-level request state only when hotlist and RSS hit the
-    # same origin (LINUX DO). NodeSeek hotlists read an independent third-party JSON endpoint.
+    # Auxiliary (hotlist) shares WebsiteRequestState only when hotlist and RSS hit the same
+    # origin (LINUX DO). Separate hotlist origins (NodeSeek) store explicit Retry-After on
+    # HotlistRuntimeState so RSS and hotlist limits stay strictly isolated.
     if auxiliary and website_id != "linuxdo":
-        return empty
+        rt = session.get(HotlistRuntimeState, website_id)
+        if rt is None or rt.retry_after_until <= now:
+            return empty
+        code = rt.retry_after_code or "server_retry_after"
+        return {
+            **empty,
+            "until": rt.retry_after_until,
+            "code": "server_retry_after",
+            "reason": "server_retry_after",
+            "site_limit_until": rt.retry_after_until,
+            "site_limit_reason": "server_retry_after",
+            "site_limit_code": code,
+            "retry_after_until": rt.retry_after_until,
+        }
     row = session.get(WebsiteRequestState, website_id)
     if row is None:
         return empty
@@ -357,6 +416,11 @@ def clear_local_backoff(
             if not row.error_code or row.error_code in ENGINE_LOCAL_FAILURES:
                 row.error_code = "server_retry_after"
         _sync_summary(row, now)
+    if website_id != "linuxdo" and not clear_engine_backoff:
+        rt = session.get(HotlistRuntimeState, website_id)
+        if rt is not None and rt.retry_after_until <= now:
+            rt.retry_after_until = 0
+            rt.retry_after_code = None
     return request_state_detail(session, website_id, now, auxiliary=not clear_engine_backoff)
 
 
@@ -466,11 +530,30 @@ class WebsiteRequestBudget:
         so a timed-out fetch records backoff at most once.
         """
         if website_id != "linuxdo":
-            if timeout is None:
-                yield
-            else:
-                async with asyncio.timeout(timeout):
+            if auxiliary:
+                now = self.clock()
+                until, code = await database_call(self._view_hotlist_retry_after, website_id, now)
+                if until > now:
+                    raise SourceDeferred(until, code or "server_retry_after")
+            try:
+                if timeout is None:
                     yield
+                else:
+                    async with asyncio.timeout(timeout):
+                        yield
+            except SourceFailure as error:
+                if auxiliary and error.retry_after:
+                    await database_call(
+                        self._record_hotlist_retry_after,
+                        website_id,
+                        error.retry_after,
+                        self.clock(),
+                        error.code,
+                    )
+                raise
+            else:
+                if auxiliary and not manual:
+                    await database_call(self._clear_hotlist_retry_after, website_id, self.clock())
             return
         if self.lock.locked():
             raise SourceDeferred(self.clock() + REQUEST_GAP, "source_busy")
@@ -514,6 +597,18 @@ class WebsiteRequestBudget:
             else:
                 if not auxiliary:
                     await database_call(self.succeeded, check_current=is_current)
+
+    def _view_hotlist_retry_after(self, website_id, now):
+        with Session(self.engine) as session:
+            return request_state(session, website_id, now, auxiliary=True)
+
+    def _record_hotlist_retry_after(self, website_id, retry_after, now, code):
+        with write_session(self.engine) as session:
+            record_hotlist_retry_after(session, website_id, retry_after, at=now, code=code)
+
+    def _clear_hotlist_retry_after(self, website_id, now):
+        with write_session(self.engine) as session:
+            clear_resolved_hotlist_retry_after(session, website_id, at=now)
 
     def view(self, website_id, *, manual=False, auxiliary=False):
         with Session(self.engine) as session:

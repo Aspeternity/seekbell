@@ -26,9 +26,10 @@ from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.errors import SourceDeferred, SourceFailure
 from seekbell.services.collectors import resolve_hotlist_engine
 from seekbell.services.request_budget import (
-    MAX_RETRY_AFTER,
-    record_retry_after,
+    WAIT_REASON_LABELS,
+    record_hotlist_retry_after,
     request_state,
+    request_state_detail,
 )
 from seekbell.services.runtime_state import get_hotlist_runtime_state, hotlist_cycle_matches
 from seekbell.services.source_probe import (
@@ -115,16 +116,46 @@ def hotlist_probe_view(
     }
 
 
-def _next_hotlist_test_at(session: Session, website_id: str, probe: HotlistProbe | None, at: float):
+def _hotlist_manual_wait(session: Session, website_id: str, probe: HotlistProbe | None, at: float):
     if website_id == "linuxdo":
-        return _linuxdo_manual_wait(session, probe, at)["until"]
-    if probe is None:
-        return 0
-    return max(
-        probe.next_attempt_at if probe.status == "failure" else 0,
+        return _linuxdo_manual_wait(session, probe, at)
+    detail = request_state_detail(session, website_id, at, auxiliary=True)
+    own = (
         (probe.finished_at if probe.finished_at is not None else probe.started_at)
-        + TEST_COOLDOWN_SECONDS,
+        + TEST_COOLDOWN_SECONDS
+        if probe is not None
+        else 0.0
     )
+    probe_wait = probe.next_attempt_at if (probe is not None and probe.status == "failure") else 0.0
+    until = max(own, probe_wait, detail["retry_after_until"])
+    if (
+        detail["retry_after_until"] > at
+        and detail["retry_after_until"] >= max(own, probe_wait) - 1.0
+    ):
+        return {
+            "until": until,
+            "reason": "server_retry_after",
+            "code": "server_retry_after",
+            "label": WAIT_REASON_LABELS.get("server_retry_after"),
+            "site_limit_until": detail["retry_after_until"],
+            "site_limit_reason": "server_retry_after",
+            "site_limit_label": WAIT_REASON_LABELS.get("server_retry_after"),
+            "site_limit_code": detail["site_limit_code"],
+        }
+    return {
+        "until": until,
+        "reason": None,
+        "code": None,
+        "label": None,
+        "site_limit_until": detail["retry_after_until"] or None,
+        "site_limit_reason": detail["site_limit_reason"],
+        "site_limit_label": WAIT_REASON_LABELS.get(detail["site_limit_reason"]),
+        "site_limit_code": detail["site_limit_code"],
+    }
+
+
+def _next_hotlist_test_at(session: Session, website_id: str, probe: HotlistProbe | None, at: float):
+    return _hotlist_manual_wait(session, website_id, probe, at)["until"]
 
 
 def get_hotlist_probe(
@@ -146,7 +177,11 @@ def get_hotlist_probe(
         rt = session.get(HotlistRuntimeState, website_id)
         hotlist_id, effective_id = resolve_hotlist_engine(session, website_id)
         snap = snapshot_engine(session, effective_id)
-        wait = _linuxdo_manual_wait(session, probe, now) if website_id == "linuxdo" else None
+        wait = (
+            _linuxdo_manual_wait(session, probe, now)
+            if website_id == "linuxdo"
+            else _hotlist_manual_wait(session, website_id, probe, now)
+        )
         result = hotlist_probe_view(
             probe,
             website_id=website_id,
@@ -193,15 +228,24 @@ def reserve(engine, website_id: str, period: str, at: float):
                     reason = f"热榜连接测试操作过于频繁（每 {TEST_COOLDOWN_SECONDS} 秒最多一次）"
                 else:
                     reason = "正在等待同站请求间隔，请稍后重试"
-            elif (
-                probe
-                and probe.status == "failure"
-                and probe.code
-                and probe.next_attempt_at
-                > (probe.finished_at if probe.finished_at is not None else probe.started_at)
-                + TEST_COOLDOWN_SECONDS
-            ):
-                reason = f"来源要求稍后再试（{probe.code}），热榜连接测试也需等待"
+            else:
+                wait = _hotlist_manual_wait(session, website_id, probe, at)
+                if wait["reason"] == "server_retry_after":
+                    code_hint = wait["site_limit_code"]
+                    reason = (
+                        f"来源要求稍后再试（{code_hint}），热榜连接测试也需等待"
+                        if code_hint and code_hint != "server_retry_after"
+                        else "来源要求稍后再试，热榜连接测试也需等待"
+                    )
+                elif (
+                    probe
+                    and probe.status == "failure"
+                    and probe.code
+                    and probe.next_attempt_at
+                    > (probe.finished_at if probe.finished_at is not None else probe.started_at)
+                    + TEST_COOLDOWN_SECONDS
+                ):
+                    reason = f"来源要求稍后再试（{probe.code}），热榜连接测试也需等待"
             raise ProbeConflict(f"{reason}；约 {math.ceil(delay)} 秒后可再次测试。", delay)
         hotlist_id, effective_id = resolve_hotlist_engine(session, website_id)
         engine_snap = snapshot_engine(session, effective_id)
@@ -340,21 +384,22 @@ def finish(
                 probe.page_ms = error.page_ms
             if error.http_status is not None:
                 probe.http_status = error.http_status
+            if error.retry_after:
+                until = record_hotlist_retry_after(
+                    session, website_id, error.retry_after, at=at, code=error.code
+                )
+                probe.next_attempt_at = max(probe.next_attempt_at, until)
             if linuxdo:
-                if error.retry_after:
-                    record_retry_after(
-                        session, "linuxdo", error.retry_after, at=at, code=error.code
-                    )
                 probe.next_attempt_at = max(
                     probe.next_attempt_at, request_state(session, "linuxdo", at, manual=True)[0]
                 )
-            elif error.retry_after:
-                probe.next_attempt_at = max(
-                    probe.next_attempt_at, at + min(MAX_RETRY_AFTER, error.retry_after)
-                )
         else:
             probe.status, probe.code, probe.item_count = "success", None, count
-        wait = _linuxdo_manual_wait(session, probe, at) if linuxdo else None
+        wait = (
+            _linuxdo_manual_wait(session, probe, at)
+            if linuxdo
+            else _hotlist_manual_wait(session, website_id, probe, at)
+        )
         return hotlist_probe_view(
             probe,
             website_id=website_id,
@@ -440,10 +485,8 @@ def finish_deferred(
             probe.engine_id = engine_id
         if duration_ms is not None:
             probe.duration_ms = duration_ms
-        wait = None
-        if website_id == "linuxdo":
-            wait = _linuxdo_manual_wait(session, probe, at)
-            probe.next_attempt_at = max(probe.next_attempt_at, wait["until"])
+        wait = _hotlist_manual_wait(session, website_id, probe, at)
+        probe.next_attempt_at = max(probe.next_attempt_at, wait["until"])
         return hotlist_probe_view(
             probe,
             website_id=website_id,
