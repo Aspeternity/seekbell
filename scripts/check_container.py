@@ -130,7 +130,7 @@ assert workspace["runtime_active"] and workspace["runtime"]["status"] == "runnin
 assert request("manage/history/posts")["total"] == 0
 assert request("manage/history/deliveries")["total"] == 0
 assert request("manage/history/tests")["total"] == 0
-assert request("manage/history/manual")["total"] == 0
+assert request("manage/history/deliveries?status=attention")["total"] == 0
 assert request("manage/history/options")["websites"][0]["id"] == "nodeseek"
 # Packaged management operations remain local and preserve current configuration.
 policy = request("manage/retention")
