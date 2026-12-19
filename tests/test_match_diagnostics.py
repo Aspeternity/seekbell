@@ -67,16 +67,16 @@ def legacy_engine(tmp_path, sites=None, deleted=False):
 
 
 def _legacy_tables(engine):
-    """Snapshot every historical table across 0014 -> head (using 0014 source_states columns)."""
+    """Snapshot every historical table across 0014 -> head (using 0014-compatible columns)."""
     cols = (
         "source_id, initialized, needs_baseline, last_attempt_at, last_success_at, "
         "last_error_code, failures, next_attempt_at, previous_window, window_count, "
         "possible_gap, last_gap_at"
     )
+    outbox_cols = ", ".join(c.name for c in Outbox.__table__.columns if c.name != "acknowledged_at")
     from seekbell.db.models import (
         DeliveredPost,
         DeliveryAttempt,
-        ManualDelivery,
         RuleHit,
         TargetTestAttempt,
     )
@@ -85,17 +85,16 @@ def _legacy_tables(engine):
         Post,
         SeenPost,
         RuleHit,
-        Outbox,
         DeliveredPost,
         DeliveryAttempt,
         TaskEvaluation,
         TaskVersion,
         TargetTestAttempt,
-        ManualDelivery,
         SourceRun,
     ]
     with engine.connect() as connection:
         snap = {m.__tablename__: connection.execute(select(m)).all() for m in models}
+        snap["outbox"] = connection.execute(text(f"SELECT {outbox_cols} FROM outbox")).all()
         snap["source_states"] = connection.execute(text(f"SELECT {cols} FROM source_states")).all()
         return snap
 
@@ -186,7 +185,7 @@ def test_repair_new_version_preserves_history_and_never_replays(tmp_path):
             )
         before = _legacy_tables(engine)
         migrate(engine)
-        assert schema_revision(engine) == "0025_runtime_state_cycles"
+        assert schema_revision(engine) == "0026_attention_and_drop_manual"
         after = _legacy_tables(engine)
         assert {k: v for k, v in after.items() if k != "task_versions"} == {
             k: v for k, v in before.items() if k != "task_versions"

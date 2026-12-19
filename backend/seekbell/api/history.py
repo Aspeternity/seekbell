@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from seekbell.api.auth import require_admin
+from seekbell.api.overview import snapshot_time
 from seekbell.services.history import History, MissingHistory, date_range_window
 from seekbell.services.post_diagnosis import PostDiagnosis
 
@@ -64,7 +65,7 @@ def counts(reader: Reader):
 @router.get("/dates")
 def dates(
     reader: Reader,
-    scope: Literal["posts", "deliveries", "manual", "tests"] = "posts",
+    scope: Literal["posts", "deliveries", "tests"] = "posts",
     timezone: str = Query("Asia/Shanghai", max_length=64),
     before: date | None = None,
     limit: int = Query(100, ge=1, le=100),
@@ -158,12 +159,16 @@ def deliveries(
     params: Paging,
     window: DateWindow,
     reader: Reader,
+    at: Annotated[float, Depends(snapshot_time)],
     q: str = Query("", max_length=200),
-    status: Literal["all", "pending", "retry", "leased", "sent", "failed", "cancelled"] = "all",
+    status: Literal[
+        "all", "attention", "pending", "retry", "leased", "sent", "failed", "cancelled"
+    ] = "all",
     target_id: str = Query("", max_length=80),
     website_id: str = Query("", max_length=80),
     post_id: str = Query("", max_length=400),
     uncertain: bool | None = None,
+    attention: bool | None = None,
 ):
     return found(
         reader.list_deliveries,
@@ -175,13 +180,33 @@ def deliveries(
         website_id=website_id,
         post_id=post_id,
         uncertain=uncertain,
+        attention=attention,
+        at=at,
     )
+
+
+@router.post("/deliveries/acknowledge-all")
+def acknowledge_all_deliveries(
+    reader: Reader,
+    at: Annotated[float, Depends(snapshot_time)],
+):
+    return reader.acknowledge_all_failed(at=at)
+
+
+@router.post("/deliveries/{key}/acknowledge")
+def acknowledge_delivery(
+    key: str,
+    reader: Reader,
+    at: Annotated[float, Depends(snapshot_time)],
+):
+    return found(reader.acknowledge_delivery, key, at=at)
 
 
 @router.get("/deliveries/{key}")
 def delivery(
     key: str,
     reader: Reader,
+    at: Annotated[float, Depends(snapshot_time)],
     attempt_page: int = Query(1, ge=1, le=100000),
     task_page: int = Query(1, ge=1, le=100000),
     page_size: int = Query(20, ge=1, le=100),
@@ -192,6 +217,7 @@ def delivery(
         attempt_page=attempt_page,
         task_page=task_page,
         page_size=page_size,
+        at=at,
     )
 
 
@@ -212,33 +238,3 @@ def tests(
 @router.get("/tests/{key}")
 def target_test(key: str, reader: Reader):
     return found(reader.get_test, key)
-
-
-@router.get("/manual")
-def manual(
-    params: Paging,
-    window: DateWindow,
-    reader: Reader,
-    q: str = Query("", max_length=200),
-    target_id: str = Query("", max_length=80),
-    source_event_id: str = Query("", max_length=80),
-    status: Literal["all", "success", "transient_error", "permanent_error", "unknown"] = "all",
-):
-    return reader.list_manual(
-        **params,
-        window=window,
-        q=q,
-        status=status,
-        target_id=target_id,
-        source_event_id=source_event_id,
-    )
-
-
-@router.get("/manual/{key}")
-def manual_detail(
-    key: str,
-    reader: Reader,
-    task_page: int = Query(1, ge=1, le=100000),
-    page_size: int = Query(20, ge=1, le=100),
-):
-    return found(reader.get_manual, key, task_page=task_page, page_size=page_size)

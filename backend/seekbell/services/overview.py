@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Integer, and_, cast, func, or_, select
+from sqlalchemy import Integer, and_, cast, func, select
 
 from seekbell.db.models import (
     DeliveredPost,
@@ -21,7 +21,14 @@ from seekbell.db.models import (
     WebsiteInstallation,
     WorkspacePreferences,
 )
-from seekbell.services.history import date_window, decisions, error_code, post_key, read_session
+from seekbell.services.history import (
+    attention_condition,
+    date_window,
+    decisions,
+    error_code,
+    post_key,
+    read_session,
+)
 from seekbell.services.request_budget import request_state
 from seekbell.services.source_probe import next_source_attempt
 
@@ -206,10 +213,7 @@ def overview(engine, range_name="24h", *, at=None):
             "current": {
                 "queue": queue,
                 "uncertain": total(Outbox, Outbox.uncertain.is_(True)),
-                "attention": total(
-                    Outbox,
-                    or_(Outbox.status.in_(("failed", "retry")), Outbox.uncertain.is_(True)),
-                ),
+                "attention": total(Outbox, attention_condition(at=end)),
             },
             "buckets": [
                 {

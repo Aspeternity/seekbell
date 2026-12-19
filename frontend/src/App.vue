@@ -35,7 +35,11 @@ function normalize(hash: string) {
     if (p === '/settings/retention') return '/settings/data?section=retention'
     if (p === '/settings/diagnostics' || p === '/operations') return '/operations/status'
     if (p === '/content' || p.startsWith('/content/')) return '/operations' + p
-    const record = p.match(/^\/notifications\/(deliveries|manual|tests)(\/.*)?$/)
+    if (p === '/operations/manual' || p.startsWith('/operations/manual/'))
+      return '/operations/deliveries'
+    if (p === '/notifications/manual' || p.startsWith('/notifications/manual/'))
+      return '/operations/deliveries'
+    const record = p.match(/^\/notifications\/(deliveries|tests)(\/.*)?$/)
     if (record) return '/operations/' + record[1] + (record[2] || '')
     return p === '/notifications'
       ? '/notifications/targets'
@@ -59,6 +63,9 @@ const parts = computed(() => path.value.split('?')[0]!.split('/').filter(Boolean
 const page = computed(() => parts.value[0] || 'overview')
 const recordTarget = computed(
   () => new URLSearchParams(path.value.split('?')[1] || '').get('target') || undefined,
+)
+const recordStatus = computed(
+  () => new URLSearchParams(path.value.split('?')[1] || '').get('status') || undefined,
 )
 const authPage = computed(() => ['login', 'setup'].includes(page.value))
 const editId = computed(() => parts.value[1] || 'new')
@@ -401,6 +408,7 @@ function showInfo() {
             :section="parts[1]!"
             :record-id="parts[2]"
             :initial-target="recordTarget"
+            :initial-status="recordStatus"
             @navigate="navigate"
           />
           <Targets v-else-if="page === 'notifications' && validPage" @navigate="navigate" />

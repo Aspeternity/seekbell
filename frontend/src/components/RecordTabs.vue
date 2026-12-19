@@ -35,7 +35,6 @@ onBeforeUnmount(() => {
       <button
         v-for="item in [
           { id: 'deliveries', label: '投递记录', count: notificationCounts?.deliveries },
-          { id: 'manual', label: '手动重发', count: notificationCounts?.manual },
           { id: 'tests', label: '测试记录', count: notificationCounts?.tests },
         ]"
         :key="item.id"

@@ -11,7 +11,6 @@ from fastapi.testclient import TestClient
 from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
-    DeliveredPost,
     DeliveryAttempt,
     NotificationTarget,
     Outbox,
@@ -29,8 +28,8 @@ from seekbell.notifiers.smtp import SMTP_TIMEOUT, SMTPNotifier
 from seekbell.services.alerts import AlertWorker, get_settings, observe, update_settings
 from seekbell.services.configuration import Configuration
 from seekbell.services.delivery import IDLE_PROBE_DELAYS, DeliveryWorker
-from seekbell.services.manual_sending import ConfiguredTargetTesting, ManualSending
 from seekbell.services.operations import problem_detail, problem_history, status
+from seekbell.services.target_testing import ConfiguredTargetTesting
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -310,18 +309,6 @@ def test_target_test_and_manual_resend_clear_delivery_fault_and_preserve_dedupe(
         assert row["fault"] is False
         assert row["recovered_at"] == AT - 10
         assert row["reset_at"] is None
-
-        # 3. New fault -> manual resend success clears fault without touching Outbox/DeliveredPost.
-        event_id2, _ = _seed_failed_delivery(
-            app.state.engine, target_id, at=AT + 10, post_id="rec-2"
-        )
-        manual = ManualSending(app.state.engine, {"webhook": ok_stub}, clock=lambda: AT + 50)
-        asyncio.run(manual.run(event_id2))
-        with Session(app.state.engine) as session:
-            state = session.get(SystemState, "delivery:" + target_id)
-            assert state.fault is False and state.updated_at == AT + 50
-            assert session.get(Outbox, event_id2).status == "failed"
-            assert session.get(DeliveredPost, ("nodeseek", "rec-2", target_id)) is None
 
 
 def test_stale_test_started_before_newer_fault_cannot_clear_it(tmp_path):

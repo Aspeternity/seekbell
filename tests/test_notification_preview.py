@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from seekbell.config import Settings
-from seekbell.db.models import ManualDelivery, NotificationTarget, Outbox, TargetTestAttempt
+from seekbell.db.models import NotificationTarget, Outbox, TargetTestAttempt
 from seekbell.main import create_app
 from seekbell.notifiers.configs import validate_config
 from seekbell.notifiers.http import HTTPNotifier
@@ -33,7 +33,7 @@ def business_counts(engine):
     with Session(engine) as session:
         return {
             model.__tablename__: session.scalar(select(func.count()).select_from(model))
-            for model in (NotificationTarget, Outbox, TargetTestAttempt, ManualDelivery)
+            for model in (NotificationTarget, Outbox, TargetTestAttempt)
         }
 
 

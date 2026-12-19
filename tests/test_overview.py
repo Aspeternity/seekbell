@@ -57,7 +57,7 @@ def test_overview_aggregates_persisted_records_without_duplicate_attempts_or_tes
         "delivered": 2,
         "source_failures": 0,
     }
-    assert data["current"]["attention"] == 3
+    assert data["current"]["attention"] == 1
     assert data["current"]["uncertain"] == 2
     assert data["current"]["queue"] == {"sent": 2, "failed": 1, "leased": 1, "pending": 20}
     assert not data["runtime_active"]
@@ -112,7 +112,7 @@ def test_time_windows_are_half_open_and_buckets_sum_to_match_count(records):
     assert week["window"]["matches"] == 23
     assert week["tasks"][0]["matches"] == 22
     assert sum(b["matches"] for b in week["buckets"]) == 23
-    # Current attention covers all retained events, independently of selected window.
+    # Current attention covers active retries and unacknowledged failed deliveries within 7 days.
     assert data["current"] == week["current"]
 
 

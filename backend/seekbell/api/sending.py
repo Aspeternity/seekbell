@@ -9,8 +9,7 @@ from seekbell.api.auth import require_admin
 from seekbell.notifiers.preview import telegram_preview
 from seekbell.services.display import get_display
 from seekbell.services.history import History
-from seekbell.services.manual_sending import MissingSend, preview
-from seekbell.services.target_testing import OperationConflict
+from seekbell.services.target_testing import MissingSend, OperationConflict, preview
 
 router = APIRouter(prefix="/api/manage", dependencies=[Depends(require_admin)])
 
@@ -22,10 +21,10 @@ class SendInput(BaseModel):
 
 
 def services(request: Request):
-    return request.app.state.target_testing, request.app.state.manual_sending
+    return request.app.state.target_testing
 
 
-Services = Annotated[tuple, Depends(services)]
+Services = Annotated[object, Depends(services)]
 
 
 class MessagePreviewInput(BaseModel):
@@ -48,11 +47,6 @@ def target_preview(key: str, request: Request):
     return preview(request.app.state.engine, key)
 
 
-@router.get("/deliveries/{key}/resend-preview")
-def resend_preview(key: str, request: Request):
-    return preview(request.app.state.engine, key, manual=True)
-
-
 async def execute(request, sender, key, values):
     gate: asyncio.Semaphore = request.app.state.sending_gate
     if gate.locked():
@@ -62,15 +56,9 @@ async def execute(request, sender, key, values):
 
 
 @router.post("/targets/{key}/test")
-async def test_target(key: str, values: SendInput, request: Request, senders: Services):
-    result = await execute(request, senders[0], key, values)
+async def test_target(key: str, values: SendInput, request: Request, sender: Services):
+    result = await execute(request, sender, key, values)
     return History(request.app.state.engine).get_test(result)
-
-
-@router.post("/deliveries/{key}/resend")
-async def resend(key: str, values: SendInput, request: Request, senders: Services):
-    result = await execute(request, senders[1], key, values)
-    return History(request.app.state.engine).get_manual(result)
 
 
 def install_errors(app):

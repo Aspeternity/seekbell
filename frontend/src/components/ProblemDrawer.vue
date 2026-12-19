@@ -250,7 +250,7 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
                 连接测试只检查连接和解析，不入库、不发通知。修好后无需操作，下一轮采集成功时自动标记恢复。
               </template>
               <template v-else-if="verifyKind === 'target_test'">
-                目标测试或手动重发使用当前配置发送成功后，会自动标记恢复。对于临时网络问题，队列为空时后台也会低频只读探活（不发消息）自动恢复。
+                目标测试使用当前配置发送成功后，会自动标记恢复。对于临时网络问题，队列为空时后台也会低频只读探活（不发消息）自动恢复。
               </template>
               <template v-else>重启容器后，后台服务恢复运行即标记恢复。</template>
             </p>

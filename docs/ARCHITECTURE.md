@@ -510,3 +510,11 @@ HotlistSource新增retention（周期→秒），snapshot_max_age(period)默认8
 - **等价真实发送自动清除故障**：新增 `alerts.recover_delivery_target()`，当目标测试（`TargetTestAttempt`，允许暂停中目标验证）、手动重发（`ManualDelivery`）或系统告警发送（`AlertWorker`）使用当前最新 `revision` 且启动时刻晚于当前故障起点并发送成功时，直接通过 `observe("delivery:" + target_id, False, ...)` 记录恢复，不改动原有去重账本（`DeliveredPost`）或历史 `Outbox` 状态。
 - **故障空闲期低频只读探活**：`HTTPNotifier.probe()`（Telegram `GET /getMe`、Bark `GET /ping`；Webhook 返回 `None` 不发虚假请求）与 `SMTPNotifier.probe()`（建连/TLS/认证握手不发邮件）经 `ConfiguredNotifier.probe()` 暴露。`DeliveryWorker` 仅在目标处于 `SystemState.fault=True`、启用、队列为空（无 `pending`/`retry`/`leased`）、且故障码属于可探活的临时网络错误时，按内存指数退避 `(60, 120, 300, 600, 900)` 秒执行只读探活；平时健康目标零额外请求。探活成功即恢复，收到 `permanent_error` 时停止该代次/版本探活且不篡改原错误码。
 - **手动重置与读模型一致**：新增 `POST /api/manage/operations/targets/{key}/reset` 复用 `close_fault(..., reason_code="manual_reset")` 归档活动故障（取消待发告警、不发伪恢复通知）；`operations._targets()` 增加 `fault`、`recovered_at`、`reset_at`，区分已验证恢复与手动重置待验证；运行中心在仅剩“等待验证”问题时使用中性顶部横幅，队列为空时动态移除误导性的“等待自动重试”步骤。
+
+## 待关注投递收件箱与移除手动重发（2026-12-19，schema 0026）
+
+针对时效性较强的论坛提醒，正式移除手动重发并将概览“待关注的投递”改造为可自动清零的待关注收件箱：
+
+- **数据迁移（`0026_attention_and_drop_manual`）**：为 `outbox` 新增可空 `acknowledged_at`（Float），并删除 `manual_deliveries` 表（保留历史迁移 `0006`/`0008` 不改，降级路径对称恢复）。移除 `ManualDelivery` 模型、`services/manual_sending.py`、`/api/manage/deliveries/{key}/resend*`、`/api/manage/history/manual*` 及备份/保留/移除预览中的手动重发引用；独立目标测试（`ConfiguredTargetTesting` 迁至 `services/target_testing.py`）与故障恢复闭环保持完整。
+- **统一待关注语义与时钟一致**：`services/history.py` 定义 `ATTENTION_WINDOW_SECONDS = 7 * 86400`、`attention_condition(at=...)` 与 `unacknowledged_failed_condition(at=...)`，由 `services/overview.py`（`current.attention`）和 `api/history.py`（复用 `Depends(snapshot_time)`）共用：仅计入 `Outbox.status == "retry"`，或 `status == "failed"` 且 `acknowledged_at IS NULL` 且 `coalesce(completed_at, created_at) >= now - 7d`；已成功（`sent`）或已取消（`cancelled`）投递即使曾有 `uncertain=True` 也不再进入待关注，历史 `uncertain` 审计标记完整保留。
+- **知晓接口与记录筛选**：`GET /api/manage/history/deliveries` 新增 `status=attention` 与 `attention` 布尔筛选，返回 `unacknowledged_failed` 统计及单条 `original_url`/`completed_at`/`acknowledged_at`/`needs_attention`；新增幂等接口 `POST /api/manage/history/deliveries/{key}/acknowledge` 与 `POST /api/manage/history/deliveries/acknowledge-all`（仅写入未确认失败项的 `acknowledged_at`，绝不修改 `Outbox.status='failed'` 或 `DeliveredPost` 去重账本）。

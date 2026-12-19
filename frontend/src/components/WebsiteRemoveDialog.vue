@@ -25,7 +25,6 @@ const countRows = computed(() => {
     { label: '关键词命中记录', count: c.rule_hits },
     { label: '任务匹配评估记录', count: c.task_evaluations },
     { label: '通知队列与投递记录', count: c.outbox },
-    { label: '手动重发记录', count: c.manual_deliveries },
     { label: '采集运行与诊断记录', count: c.source_runs },
     { label: '连接测试记录', count: c.probes },
     { label: '系统故障历史事件', count: c.system_events },

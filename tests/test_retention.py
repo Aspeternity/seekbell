@@ -9,7 +9,6 @@ from seekbell.db.models import (
     Administrator,
     DeliveredPost,
     DeliveryAttempt,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     OutboxContribution,
@@ -70,7 +69,6 @@ HISTORY = (
     OutboxContribution,
     DeliveryAttempt,
     TargetTestAttempt,
-    ManualDelivery,
     SourceRun,
 )
 
@@ -139,25 +137,21 @@ def test_recent_cancellation_and_late_results_start_a_new_retention_window(histo
         assert session.scalars(select(Outbox).where(Outbox.status == "cancelled")).all()
 
 
-def test_inflight_explicit_operations_survive_and_retained_manual_history_can_outlive_source(
-    history,
-):
+def test_inflight_explicit_operations_and_unfinished_attempts_survive(history):
     app, _, ids, _ = history
     at = ids["base"] + 40 * 86400
     with write_session(app.state.engine) as session:
         source = session.get(Outbox, ids["sent"])
         for key, finish in (
-            ("old-manual", ids["base"] + 10),
-            ("new-manual", at - 1),
-            ("open-manual", None),
+            ("old-test", ids["base"] + 10),
+            ("new-test", at - 1),
+            ("open-test", None),
         ):
             session.add(
-                ManualDelivery(
+                TargetTestAttempt(
                     id=key,
-                    source_event_id=source.id,
                     target_id=source.target_id,
                     target_snapshot=copy.deepcopy(source.target_snapshot),
-                    payload=copy.deepcopy(source.payload),
                     started_at=ids["base"],
                     finished_at=finish,
                     result="unknown" if finish is None else "success",
@@ -166,19 +160,17 @@ def test_inflight_explicit_operations_survive_and_retained_manual_history_can_ou
         # An unfinished attempt protects a terminal event even if metadata is old.
         session.get(DeliveryAttempt, 1).finished_at = None
     HistoryRetention(app.state.engine).run_once(at=at)
-    reader = History(app.state.engine)
     with Session(app.state.engine) as session:
-        assert session.get(ManualDelivery, "old-manual") is None
-        assert session.get(ManualDelivery, "open-manual")
+        assert session.get(TargetTestAttempt, "old-test") is None
+        assert session.get(TargetTestAttempt, "new-test") is not None
+        assert session.get(TargetTestAttempt, "open-test") is not None
         assert session.get(Outbox, ids["sent"])  # unfinished attempt protection
     with write_session(app.state.engine) as session:
         session.get(DeliveryAttempt, 1).finished_at = ids["base"] + 61
         session.get(RetentionPolicy, 1).next_run_at = 0
     HistoryRetention(app.state.engine).run_once(at=at + 1)
-    detail = reader.get_manual("new-manual")
-    assert detail["source_event_id"] == ids["sent"]
-    assert not detail["source_exists"]
-    assert detail["result"] == "success"
+    with Session(app.state.engine) as session:
+        assert session.get(Outbox, ids["sent"]) is None
 
 
 def test_expiry_boundary_batches_and_restart_continue_without_touching_new_rows(history):

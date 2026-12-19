@@ -32,7 +32,7 @@ test('date triggers share one boundary and custom select menus follow existing c
   page,
 }, info) => {
   await login(page)
-  for (const tab of ['posts', 'deliveries', 'manual', 'tests']) {
+  for (const tab of ['posts', 'deliveries', 'tests']) {
     await nav(page, tab === 'posts' ? '/operations/content' : '/operations/' + tab)
     const control = page.getByRole('button', {
       name: tab === 'posts' ? '发现日期' : '记录日期',
@@ -80,7 +80,7 @@ test('notification tabs preserve their shell and filtering commits a complete sn
   page,
 }, info) => {
   await login(page)
-  await nav(page, '/operations/manual')
+  await nav(page, '/operations/tests')
   const tabs = page.getByRole('navigation', { name: '通知记录分类' })
   await expect(tabs).toBeVisible()
   await page.evaluate(() => {

@@ -2,6 +2,7 @@
 
 import base64
 import json
+import time as wall_time
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -12,7 +13,6 @@ from sqlalchemy.orm import Session
 from seekbell.db.models import (
     DeliveredPost,
     DeliveryAttempt,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     Post,
@@ -23,6 +23,7 @@ from seekbell.db.models import (
     TaskVersion,
     Website,
 )
+from seekbell.db.transactions import write_session
 from seekbell.sites.labels import category_label
 from seekbell.sites.registry import BUILTIN_ADAPTERS
 
@@ -172,6 +173,36 @@ def error_code(value):
 
     return (
         value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,79}", value) else None
+    )
+
+
+ATTENTION_WINDOW_SECONDS = 7 * 86400
+
+
+def attention_condition(*, at: float | None = None):
+    """Outbox rows needing attention: actively retrying, or failed within 7d and unacknowledged."""
+    now = wall_time.time() if at is None else at
+    cutoff = now - ATTENTION_WINDOW_SECONDS
+    timestamp = func.coalesce(Outbox.completed_at, Outbox.created_at)
+    return or_(
+        Outbox.status == "retry",
+        and_(
+            Outbox.status == "failed",
+            Outbox.acknowledged_at.is_(None),
+            timestamp >= cutoff,
+        ),
+    )
+
+
+def unacknowledged_failed_condition(*, at: float | None = None):
+    """Failed outbox rows within 7d that have not yet been acknowledged."""
+    now = wall_time.time() if at is None else at
+    cutoff = now - ATTENTION_WINDOW_SECONDS
+    timestamp = func.coalesce(Outbox.completed_at, Outbox.created_at)
+    return and_(
+        Outbox.status == "failed",
+        Outbox.acknowledged_at.is_(None),
+        timestamp >= cutoff,
     )
 
 
@@ -390,15 +421,25 @@ class History:
                 ],
             }
 
-    def delivery_item(self, session, event):
+    def delivery_item(self, session, event, *, at: float | None = None):
+        now = wall_time.time() if at is None else at
         snapshot = event.target_snapshot
         payload_post = event.payload.get("post", {})
         post = session.get(Post, (event.website_id, event.external_post_id))
+        timestamp = event.completed_at if event.completed_at is not None else event.created_at
+        needs_attention = event.status == "retry" or (
+            event.status == "failed"
+            and event.acknowledged_at is None
+            and timestamp >= now - ATTENTION_WINDOW_SECONDS
+        )
         return {
             "id": event.id,
             "post_id": post_key(event.website_id, event.external_post_id) if post else None,
             "website_id": event.website_id,
             "title": text(payload_post.get("title"), "内容快照缺失"),
+            "original_url": original_url(
+                event.website_id, event.external_post_id, payload_post.get("url")
+            ),
             "target_id": event.target_id,
             "target_name": text(snapshot.get("name"), "历史目标名称未记录"),
             "kind": text(snapshot.get("kind"), "unknown"),
@@ -407,6 +448,9 @@ class History:
             "uncertain": event.uncertain,
             "attempt_count": event.attempt_count,
             "created_at": event.created_at,
+            "completed_at": event.completed_at,
+            "acknowledged_at": event.acknowledged_at,
+            "needs_attention": needs_attention,
             "available_at": event.available_at,
             "last_result": event.last_result,
             "error_code": error_code(event.last_error_code),
@@ -424,8 +468,11 @@ class History:
         website_id="",
         post_id="",
         uncertain=None,
+        attention=None,
         window=None,
+        at=None,
     ):
+        now = wall_time.time() if at is None else at
         statement = select(Outbox)
         if q:
             statement = statement.where(
@@ -434,8 +481,14 @@ class History:
                     Outbox.target_snapshot["name"].as_string().icontains(q, autoescape=True),
                 )
             )
-        if status != "all":
+        if status == "attention":
+            statement = statement.where(attention_condition(at=now))
+        elif status != "all":
             statement = statement.where(Outbox.status == status)
+        if attention is True:
+            statement = statement.where(attention_condition(at=now))
+        elif attention is False:
+            statement = statement.where(~attention_condition(at=now))
         if target_id:
             statement = statement.where(Outbox.target_id == target_id)
         if website_id:
@@ -450,6 +503,11 @@ class History:
         statement = bounded_date(statement, Outbox.created_at, window)
         with read_session(self.engine) as session:
             total = session.scalar(select(func.count()).select_from(statement.subquery()))
+            unacked_failed = session.scalar(
+                select(func.count())
+                .select_from(Outbox)
+                .where(unacknowledged_failed_condition(at=now))
+            )
             rows = session.scalars(
                 statement.order_by(Outbox.created_at.desc(), Outbox.id)
                 .offset((page - 1) * page_size)
@@ -459,15 +517,43 @@ class History:
                 "total": total,
                 "page": page,
                 "page_size": page_size,
-                "items": [self.delivery_item(session, event) for event in rows],
+                "unacknowledged_failed": unacked_failed,
+                "items": [self.delivery_item(session, event, at=now) for event in rows],
             }
 
-    def get_delivery(self, key, *, attempt_page=1, task_page=1, page_size=20):
+    def acknowledge_delivery(self, key: str, *, at: float | None = None) -> dict:
+        now = wall_time.time() if at is None else at
+        with write_session(self.engine) as session:
+            event = session.get(Outbox, key)
+            if event is None:
+                raise MissingHistory("投递记录不存在或已清理。")
+            changed = False
+            if event.status == "failed" and event.acknowledged_at is None:
+                event.acknowledged_at = now
+                changed = True
+            return {
+                "ok": True,
+                "id": event.id,
+                "acknowledged": changed,
+                "acknowledged_at": event.acknowledged_at,
+            }
+
+    def acknowledge_all_failed(self, *, at: float | None = None) -> dict:
+        now = wall_time.time() if at is None else at
+        with write_session(self.engine) as session:
+            rows = session.scalars(
+                select(Outbox).where(unacknowledged_failed_condition(at=now))
+            ).all()
+            for row in rows:
+                row.acknowledged_at = now
+            return {"ok": True, "acknowledged": len(rows), "acknowledged_at": now}
+
+    def get_delivery(self, key, *, attempt_page=1, task_page=1, page_size=20, at=None):
         with read_session(self.engine) as session:
             event = session.get(Outbox, key)
             if event is None:
                 raise MissingHistory("投递记录不存在或已清理。")
-            result = self.delivery_item(session, event)
+            result = self.delivery_item(session, event, at=at)
             raw_post = event.payload.get("post", {})
             result["post"] = {
                 field: raw_post.get(field)
@@ -534,15 +620,8 @@ class History:
             )
             return result
 
-    def list_tests(self, **filters):
-        return self._list_explicit(TargetTestAttempt, **filters)
-
-    def list_manual(self, **filters):
-        return self._list_explicit(ManualDelivery, **filters)
-
-    def _list_explicit(
+    def list_tests(
         self,
-        model,
         *,
         page=1,
         page_size=20,
@@ -550,24 +629,21 @@ class History:
         status="all",
         target_id="",
         window=None,
-        source_event_id="",
     ):
-        statement = select(model)
+        statement = select(TargetTestAttempt)
         if q:
             statement = statement.where(
-                model.target_snapshot["name"].as_string().icontains(q, autoescape=True)
+                TargetTestAttempt.target_snapshot["name"].as_string().icontains(q, autoescape=True)
             )
         if status != "all":
-            statement = statement.where(model.result == status)
+            statement = statement.where(TargetTestAttempt.result == status)
         if target_id:
-            statement = statement.where(model.target_id == target_id)
-        if source_event_id and model is ManualDelivery:
-            statement = statement.where(model.source_event_id == source_event_id)
-        statement = bounded_date(statement, model.started_at, window)
+            statement = statement.where(TargetTestAttempt.target_id == target_id)
+        statement = bounded_date(statement, TargetTestAttempt.started_at, window)
         with read_session(self.engine) as session:
             total = session.scalar(select(func.count()).select_from(statement.subquery()))
             rows = session.scalars(
-                statement.order_by(model.started_at.desc(), model.id)
+                statement.order_by(TargetTestAttempt.started_at.desc(), TargetTestAttempt.id)
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             ).all()
@@ -575,10 +651,7 @@ class History:
                 "total": total,
                 "page": page,
                 "page_size": page_size,
-                "items": [
-                    self.manual_item(row) if model is ManualDelivery else self.test_item(row)
-                    for row in rows
-                ],
+                "items": [self.test_item(row) for row in rows],
             }
 
     @staticmethod
@@ -607,7 +680,6 @@ class History:
                 name: session.scalar(select(func.count()).select_from(model))
                 for name, model in (
                     ("deliveries", Outbox),
-                    ("manual", ManualDelivery),
                     ("tests", TargetTestAttempt),
                 )
             }
@@ -619,7 +691,6 @@ class History:
         column = {
             "posts": Post.first_seen_at,
             "deliveries": Outbox.created_at,
-            "manual": ManualDelivery.started_at,
             "tests": TargetTestAttempt.started_at,
         }[scope]
         boundary = date_window(before, timezone)[0] if before else None
@@ -688,55 +759,3 @@ class History:
                 ],
                 "truncated": len(task_rows) > 200 or len(category_rows) > 200 or len(targets) > 200,
             }
-
-    @staticmethod
-    def manual_item(row):
-        return {
-            **History.test_item(row),
-            "source_event_id": row.source_event_id,
-            "title": text(row.payload.get("post", {}).get("title"), "历史消息"),
-            "target_revision": row.target_snapshot.get("revision"),
-        }
-
-    def get_manual(self, key, *, task_page=1, page_size=20):
-        with read_session(self.engine) as session:
-            row = session.get(ManualDelivery, key)
-            if row is None:
-                raise MissingHistory("手动重发记录不存在或已清理。")
-            result = self.manual_item(row)
-            result["source_exists"] = session.get(Outbox, row.source_event_id) is not None
-            raw_post = row.payload.get("post", {})
-            result["post"] = {
-                field: raw_post.get(field)
-                for field in (
-                    "title",
-                    "summary",
-                    "author",
-                    "author_display_name",
-                    "category",
-                    "published_at",
-                    "first_seen_at",
-                )
-            }
-            website_id = raw_post.get("website_id")
-            external_id = raw_post.get("external_post_id")
-            result["post"]["original_url"] = original_url(
-                website_id, external_id, raw_post.get("url")
-            )
-            result["post_id"] = (
-                post_key(website_id, external_id)
-                if website_id and external_id and session.get(Post, (website_id, external_id))
-                else None
-            )
-            tasks = row.payload.get("matched_tasks", [])
-            offset = (task_page - 1) * page_size
-            result["tasks"] = {
-                "total": len(tasks),
-                "page": task_page,
-                "page_size": page_size,
-                "items": [
-                    {"name": text(item.get("name"), "历史任务"), "version": item.get("version")}
-                    for item in tasks[offset : offset + page_size]
-                ],
-            }
-            return result

@@ -28,7 +28,6 @@ test('notification tabs preserve destinations through clicks, history and reload
   await page.goto('/#/operations/deliveries')
   const tabs = page.getByRole('navigation', { name: '通知记录分类' })
   const routes = [
-    ['手动重发', 'manual'],
     ['测试记录', 'tests'],
     ['投递记录', 'deliveries'],
   ]

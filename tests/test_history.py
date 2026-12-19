@@ -5,7 +5,6 @@ import pytest
 from fastapi.testclient import TestClient
 from seekbell.config import Settings
 from seekbell.db.models import (
-    ManualDelivery,
     Outbox,
     Post,
     RuleHit,
@@ -277,7 +276,7 @@ def test_history_migration_failure_rolls_back_columns_and_revision(tmp_path):
         assert schema_revision(engine) == "0004_management"
         assert "baseline" not in {c["name"] for c in inspect(engine).get_columns("posts")}
         migrate(engine)
-        assert schema_revision(engine) == "0025_runtime_state_cycles"
+        assert schema_revision(engine) == "0026_attention_and_drop_manual"
     finally:
         engine.dispose()
 
@@ -341,8 +340,12 @@ def test_history_dates_are_real_local_days_with_complete_cursor_pagination(histo
     assert west["items"] == ["2026-10-21"]
     for scope in ("deliveries", "tests"):
         assert client.get(url, params={"scope": scope}).json()["items"] == ["2026-10-19"]
-    assert client.get(url, params={"scope": "manual"}).json() == {"items": [], "next_before": None}
-    for params in ({"timezone": "invalid"}, {"scope": "invalid"}, {"limit": 101}):
+    for params in (
+        {"timezone": "invalid"},
+        {"scope": "manual"},
+        {"scope": "invalid"},
+        {"limit": 101},
+    ):
         assert client.get(url, params=params).status_code == 422
 
 
@@ -366,7 +369,7 @@ def test_category_display_labels_do_not_change_raw_values_or_filtering(history_c
 def test_notification_counts_match_each_unfiltered_history_total(history_client):
     client, _, _ = history_client
     counts = client.get("/api/manage/history/counts").json()
-    assert counts == {"deliveries": 24, "manual": 0, "tests": 2}
+    assert counts == {"deliveries": 24, "tests": 2}
     for name, count in counts.items():
         result = client.get("/api/manage/history/" + name, params={"q": "absent"}).json()
         assert result["total"] == 0
@@ -443,7 +446,6 @@ def test_posts_in_one_collection_batch_follow_source_publication_order_without_r
     [
         ("posts", Post, "first_seen_at"),
         ("deliveries", Outbox, "created_at"),
-        ("manual", ManualDelivery, "started_at"),
         ("tests", TargetTestAttempt, "started_at"),
     ],
 )
@@ -453,7 +455,7 @@ def test_history_ranges_include_both_local_days_and_exclude_adjacent_instants(
     client, app, ids = history_client
     start, end = date_range_window(date(2026, 10, 18), date(2026, 10, 19), "Asia/Shanghai")
     with write_session(app.state.engine) as session:
-        if model in (ManualDelivery, TargetTestAttempt):
+        if model is TargetTestAttempt:
             event = session.get(Outbox, ids["sent"])
             for i in range(4):
                 fields = dict(
@@ -463,8 +465,6 @@ def test_history_ranges_include_both_local_days_and_exclude_adjacent_instants(
                     started_at=start,
                     result="success",
                 )
-                if model is ManualDelivery:
-                    fields.update(source_event_id=event.id, payload=event.payload)
                 session.add(model(**fields))
             session.flush()
         rows = session.scalars(select(model)).all()
@@ -503,7 +503,7 @@ def test_history_ranges_include_both_local_days_and_exclude_adjacent_instants(
         assert sum(data["summary"].values()) == first["total"]
 
 
-@pytest.mark.parametrize("endpoint", ["posts", "deliveries", "manual", "tests"])
+@pytest.mark.parametrize("endpoint", ["posts", "deliveries", "tests"])
 def test_range_validation_is_shared_by_all_history_lists(history_client, endpoint):
     client, _, _ = history_client
     for params in (

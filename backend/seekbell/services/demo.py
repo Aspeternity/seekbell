@@ -19,7 +19,7 @@ from seekbell.notifiers.credentials import CredentialVault
 from seekbell.services.collection import SourceRunner
 from seekbell.services.configuration import Configuration
 from seekbell.services.delivery import DeliveryWorker
-from seekbell.services.manual_sending import ConfiguredTargetTesting, ManualSending
+from seekbell.services.target_testing import ConfiguredTargetTesting
 
 
 class SyntheticStream(httpx.AsyncByteStream):
@@ -129,22 +129,14 @@ async def exercise(directory: Path) -> dict:
                 "uncertainty_retained": event.uncertain,
                 "duplicate_poll_queued": repeated.queued,
             }
-        manual = ManualSending(engine, {"webhook": notifier})
-        manual_id = await manual.run(abandoned.event_id)
-        await manual.run(abandoned.event_id, key=manual_id)
-        assert manual.get_result(manual_id)["result"] == "success"
-        result["manual_send_calls"] = len(notifier.calls) - result["mock_send_calls"]
         tester = ConfiguredTargetTesting(engine, {"webhook": notifier})
         test_id = await tester.run(target)
         await tester.run(target, key=test_id)
         assert tester.get_result(test_id)["result"] == "success"
-        result["target_test_send_calls"] = (
-            len(notifier.calls) - result["mock_send_calls"] - result["manual_send_calls"]
-        )
+        result["target_test_send_calls"] = len(notifier.calls) - result["mock_send_calls"]
         with Session(engine) as session:
             assert session.get(Outbox, abandoned.event_id).status == "sent"
             assert session.scalar(select(func.count()).select_from(DeliveredPost)) == 1
-        result["manual_dedup_preserved"] = True
         return result
     finally:
         engine.dispose()

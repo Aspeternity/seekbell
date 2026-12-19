@@ -1,9 +1,9 @@
 import { historyGet } from './history'
-import type { DeliveryRecord, ManualRecord, Options, Page, TestRecord } from './history'
+import type { DeliveryRecord, Options, Page, TestRecord } from './history'
 import { dateRangeParams, type HistoryDateRange } from './dateRange'
 import { cachedRead, fetchRead, readIsFresh } from './readCache'
 
-export const recordTabs = ['deliveries', 'manual', 'tests'] as const
+export const recordTabs = ['deliveries', 'tests'] as const
 export const recordOptionsKey = 'content:options'
 export const loadRecordOptions = () => historyGet<Options>('options')
 export interface RecordFilters {
@@ -38,7 +38,7 @@ export function recordListKey(tab: string, f: RecordFilters) {
   ])
 }
 export function loadRecordList(tab: string, f: RecordFilters) {
-  return historyGet<Page<DeliveryRecord> | Page<TestRecord> | Page<ManualRecord>>(tab, {
+  return historyGet<Page<DeliveryRecord> | Page<TestRecord>>(tab, {
     q: f.q,
     status: f.status,
     target_id: f.target,

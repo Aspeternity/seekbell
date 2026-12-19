@@ -17,7 +17,6 @@ from seekbell.db.models import (
     HotlistProbe,
     HotlistRuntimeState,
     HotlistSnapshot,
-    ManualDelivery,
     Outbox,
     OutboxContribution,
     Post,
@@ -73,33 +72,15 @@ def _linked_tasks(session: Session, website_id: str) -> list[dict]:
     ]
 
 
-def _manual_delivery_rows(
-    session: Session, website_id: str, outbox_ids: set[str]
-) -> list[ManualDelivery]:
-    matched: list[ManualDelivery] = []
-    for row in session.scalars(select(ManualDelivery)):
-        if row.source_event_id in outbox_ids:
-            matched.append(row)
-            continue
-        payload = row.payload if isinstance(row.payload, dict) else {}
-        post = payload.get("post") if isinstance(payload.get("post"), dict) else {}
-        if payload.get("website_id") == website_id or post.get("website_id") == website_id:
-            matched.append(row)
-    return matched
-
-
 def _active_inflight_deliveries(
     session: Session,
     website_id: str,
     source_id: str,
     now: float,
     *,
-    outbox_ids: set[str] | None = None,
-    manual_rows: list[ManualDelivery] | None = None,
-    active_manual_ids: Collection[str] = (),
     active_alert_ids: Collection[str] = (),
 ) -> dict[str, int]:
-    """Count genuinely in-flight Outbox, ManualDelivery, and AlertDelivery sends for one site."""
+    """Count genuinely in-flight Outbox and AlertDelivery sends for one site."""
     outbox_leased = int(
         session.scalar(
             select(func.count())
@@ -113,25 +94,7 @@ def _active_inflight_deliveries(
         or 0
     )
     cutoff = now - INFLIGHT_DELIVERY_WINDOW
-    manual_set = set(active_manual_ids)
     alert_set = set(active_alert_ids)
-
-    if manual_rows is None:
-        ids = (
-            outbox_ids
-            if outbox_ids is not None
-            else set(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
-        )
-        manual_rows = _manual_delivery_rows(session, website_id, ids)
-    manual_inflight = 0
-    for row in manual_rows:
-        if (
-            row.finished_at is None
-            and row.result == "unknown"
-            and row.error_code == "send_not_completed"
-            and (row.id in manual_set or (row.started_at is not None and row.started_at > cutoff))
-        ):
-            manual_inflight += 1
 
     source_component = "source:" + source_id
     alert_rows = session.scalars(
@@ -149,10 +112,9 @@ def _active_inflight_deliveries(
         if row.id in alert_set or (row.started_at is not None and row.started_at > cutoff):
             alert_inflight += 1
 
-    total = outbox_leased + manual_inflight + alert_inflight
+    total = outbox_leased + alert_inflight
     return {
         "outbox": outbox_leased,
-        "manual": manual_inflight,
         "alerts": alert_inflight,
         "total": total,
     }
@@ -161,7 +123,6 @@ def _active_inflight_deliveries(
 def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str, int]:
     source_component = "source:" + source_id
     outbox_ids = set(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
-    manual_rows = _manual_delivery_rows(session, website_id, outbox_ids)
     posts = int(
         session.scalar(select(func.count()).select_from(Post).where(Post.website_id == website_id))
         or 0
@@ -208,7 +169,6 @@ def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str,
         )
         or 0
     )
-    manual_deliveries = len(manual_rows)
     source_runs = int(
         session.scalar(
             select(func.count()).select_from(SourceRun).where(SourceRun.source_id == source_id)
@@ -280,7 +240,6 @@ def _site_counts(session: Session, website_id: str, source_id: str) -> dict[str,
         "pending_outbox": pending_outbox,
         "delivery_attempts": delivery_attempts,
         "delivered_posts": delivered_posts,
-        "manual_deliveries": manual_deliveries,
         "source_runs": source_runs,
         "probes": source_probes + hotlist_probes,
         "system_events": system_events,
@@ -312,7 +271,6 @@ def remove_preview(
     website_id: str,
     *,
     at: float,
-    active_manual_ids: Collection[str] = (),
     active_alert_ids: Collection[str] = (),
 ) -> dict:
     with Session(engine) as session:
@@ -330,7 +288,6 @@ def remove_preview(
             website_id,
             source.id,
             at,
-            active_manual_ids=active_manual_ids,
             active_alert_ids=active_alert_ids,
         )
         counts = _site_counts(session, website_id, source.id)
@@ -352,7 +309,6 @@ def remove_preview(
                     "posts",
                     "rule_hits",
                     "outbox",
-                    "manual_deliveries",
                     "source_runs",
                     "probes",
                     "system_events",
@@ -375,7 +331,6 @@ def remove_website_data(
     delete_data: bool = False,
     confirmation: str | None = None,
     at: float,
-    active_manual_ids: Collection[str] = (),
     active_alert_ids: Collection[str] = (),
 ) -> dict:
     """Atomically execute Option A (config-only) or Option B (full site business data purge)."""
@@ -429,16 +384,11 @@ def remove_website_data(
             )
 
         outbox_ids = list(session.scalars(select(Outbox.id).where(Outbox.website_id == website_id)))
-        outbox_id_set = set(outbox_ids)
-        manual_rows = _manual_delivery_rows(session, website_id, outbox_id_set)
         inflight = _active_inflight_deliveries(
             session,
             website_id,
             source.id,
             at,
-            outbox_ids=outbox_id_set,
-            manual_rows=manual_rows,
-            active_manual_ids=active_manual_ids,
             active_alert_ids=active_alert_ids,
         )
         if inflight["total"] > 0:
@@ -450,7 +400,6 @@ def remove_website_data(
         source.enabled = False
         source_component = "source:" + source.id
 
-        manual_ids = [row.id for row in manual_rows]
         sys_event_ids = list(
             session.scalars(select(SystemEvent.id).where(SystemEvent.component == source_component))
         )
@@ -475,10 +424,7 @@ def remove_website_data(
         deleted["system_events"] = _del(SystemEvent, SystemEvent.component == source_component)
         deleted["system_states"] = _del(SystemState, SystemState.component == source_component)
 
-        # 2. Manual deliveries & automatic delivery queue/attempts/contributions for this website.
-        deleted["manual_deliveries"] = (
-            _del(ManualDelivery, ManualDelivery.id.in_(manual_ids)) if manual_ids else 0
-        )
+        # 2. Automatic delivery queue/attempts/contributions for this website.
         deleted["delivery_attempts"] = (
             _del(DeliveryAttempt, DeliveryAttempt.event_id.in_(outbox_ids)) if outbox_ids else 0
         )

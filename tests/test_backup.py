@@ -532,6 +532,16 @@ def older_archive(archive, tmp_path):
             connection.execute("DROP TABLE system_events")
             connection.execute("ALTER TABLE system_events_old RENAME TO system_events")
             connection.execute("CREATE INDEX ix_system_events_at ON system_events (at, id)")
+            # Before 0026 there was no outbox.acknowledged_at and manual_deliveries still existed.
+            connection.execute("ALTER TABLE outbox DROP COLUMN acknowledged_at")
+            connection.execute(
+                "CREATE TABLE manual_deliveries (id VARCHAR(36) NOT NULL, source_event_id "
+                "VARCHAR(36) NOT NULL, target_id VARCHAR(36) NOT NULL, "
+                "target_snapshot JSON NOT NULL, "
+                "payload JSON NOT NULL, started_at FLOAT NOT NULL, finished_at FLOAT, "
+                "result VARCHAR(32) NOT NULL, error_code VARCHAR(80), PRIMARY KEY (id), "
+                "FOREIGN KEY(target_id) REFERENCES notification_targets (id))"
+            )
             # Before 0025 there were no state cycles, hotlist probes, or split request buckets.
             connection.execute("DROP TABLE hotlist_probes")
             connection.execute("DROP TABLE hotlist_runtime_states")

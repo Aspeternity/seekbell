@@ -156,7 +156,7 @@ test('stored history filters, pages, snapshots, uncertainty and read errors rema
   await page.getByLabel('查看投递history-test-unknown', { exact: true }).click()
   await expect(page.getByRole('heading', { name: '目标测试详情' })).toBeVisible()
   await expect(page.locator('.reading-panel')).toContainText('结果未知')
-  await expect(page.locator('.reading-panel')).toContainText('不运行或重发测试')
+  await expect(page.locator('.reading-panel')).toContainText('不运行测试')
   await page.goto('/#/operations/content/missing-content-key')
   await expect(page.getByRole('alert')).toContainText('内容不存在')
   expect(bodies.length).toBeGreaterThan(10)

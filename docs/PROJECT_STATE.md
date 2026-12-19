@@ -1,42 +1,42 @@
 # 当前状态
 
-更新于 2026-12-19（Asia/Shanghai）。
+更新于 2026-12-20（Asia/Shanghai）。
 
 ## 开局
 
-正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。当前分支 `fix/delivery-recovery-loop`（基于 `main` `25651ef`，即 `v0.10.0-rc.3`）；保留未跟踪 `assets/`（待审，勿改动/提交）。
+正式环境为 SeekBell-Dev 的 `/home/dev/projects/seekbell`，先运行 `python3 scripts/dev_status.py`。`v0.10.0` 已合并至 `main`（`f2185ef`）并发布正式版与 GHCR `:0.10.0` / `:latest`（digest `sha256:b54f4cbc550f603b07423be852581db9eba3e54af6ec92f5fc1a086d78fd976f`）。当前分支 `feat/attention-inbox-remove-resend`（基于 `main` `f2185ef`，改动均在工作区未提交）；保留未跟踪 `assets/`（待审，勿改动/提交）。
 
 ## 计划位置
 
-M0–M4、v0.9.0–v0.9.3 与 `v0.10.0-rc.1`～`rc.3`（schema `0025`）已合并至 `main`。当前在 `fix/delivery-recovery-loop` 完成用户反馈的**通知渠道故障恢复完整闭环**修改并更新版本号至 **`0.10.0`**（schema 保持 `0025` 不变），正推进 PR、全量 CI 合并及 `v0.10.0` 正式版 + `latest` 双架构镜像发布：
+已完成用户确认的 **“移除手动重发 + 概览待关注投递收件箱”**并升级版本号至 **`0.10.1`**（schema `0025 → 0026`），正推进 PR、全量 CI 合并及 `v0.10.1` 正式版 + `latest` 双架构镜像发布：
 
-- **投递建连容错与快慢两段重试**：`backend/seekbell/notifiers/http.py`（`Timeout(9, connect=6)`）、`backend/seekbell/notifiers/smtp.py`（`SMTP_TIMEOUT=6`）、`backend/seekbell/domain/delivery.py`（默认 `max_attempts=8`、`DEFAULT_RETRY_DELAYS=(5, 15, 30, 60, 120, 240, 300)`，总覆盖约 12.8 分钟，永久错误仍一次即停）。
-- **真实发送等价恢复**：`backend/seekbell/services/alerts.py`（`recover_delivery_target`）、`backend/seekbell/services/target_testing.py` 与 `AlertWorker._finish` 在当前 `revision` 且启动晚于故障起点的目标测试、手动重发或告警发送成功时立即解除活动故障，不影响 `Outbox` 与 `DeliveredPost` 去重。
-- **故障空闲期低频只读探活**：`HTTPNotifier.probe`（Telegram `GET /getMe`、Bark `GET /ping`；Webhook 跳过）、`SMTPNotifier.probe`（握手+认证不发信）、`ConfiguredNotifier.probe` 与 `DeliveryWorker.probe_idle_once`（仅在故障、启用、空队列、临时网络错误码时按 `60s→120s→300s→600s→900s` 探活，健康期零请求；遇 `permanent_error` 停止探活且不改原错误码）。
-- **手动重置与运行中心 UI**：新增 `POST /api/manage/operations/targets/{key}/reset` 复用 `close_fault(..., reason_code="manual_reset")`；`operations.py`、`OperationsStatus.vue`、`ProblemDrawer.vue`、`operations.ts`、`store.ts` 区分 `recovered_at` / `reset_at`、分级顶部横幅、移除空队列“等待自动重试”误导文案并补充手动重置入口。
+- **迁移与手动重发移除**：新增 `backend/seekbell/migrations/versions/0026_attention_and_drop_manual.py`（`outbox.acknowledged_at` + `DROP TABLE manual_deliveries`）；删除 `backend/seekbell/services/manual_sending.py`，移除 `ManualDelivery`、`/resend*`、`/history/manual*` 及前端“手动重发”标签/弹窗，保留目标测试（`services/target_testing.py` 与 `SendDialog.vue` 原批准样式）。同步更新 `deploy/compose.portainer.yaml` schema 注释至 `0026`。
+- **7 天待关注收件箱与自动/显式知晓**：`backend/seekbell/services/history.py`（`ATTENTION_WINDOW_SECONDS = 7 * 86400`、`attention_condition`、`acknowledge_delivery`、`acknowledge_all_failed`）、`backend/seekbell/api/history.py`（与 `overview` 共用 `Depends(snapshot_time)`，新增 `status=attention` 与 `/acknowledge`、`/acknowledge-all`）及 `backend/seekbell/services/overview.py` 统一口径：仅计入 `retry` 与近 7 天未确认的 `failed`（保留 `status='failed'`、`uncertain` 与去重账本）。
+- **前端体验**：`Overview.vue` 0 条显示绿色“正常”，`>0` 直达 `/operations/deliveries?status=attention`；`Records.vue` 增加“待关注”筛选、顶栏提示条与“全部标为已知晓”、行内“原帖 ↗”（自动知晓）与“已知晓”按钮、详情页“打开原帖 ↗”及打开详情自动知晓并显示“已知晓时间”。
 
 ## 验证证据
 
-- 均基于 `SeekBell-Dev` `/home/dev/projects/seekbell`（`fix/delivery-recovery-loop` 未提交工作区，基线 `25651ef`）：
-  - `uv run --frozen ruff check backend tests` & `ruff format --check backend tests`：全部通过（190 files）。
-  - `uv run --frozen pytest -n auto -q`：**1134 passed**（含新增 `tests/test_delivery_recovery.py` 21 项用例）。
+- 均基于 `SeekBell-Dev` `/home/dev/projects/seekbell`（`feat/attention-inbox-remove-resend` 工作区，基线 `f2185ef`）：
+  - `uv run --frozen ruff check backend tests` & `ruff format --check backend tests`：全部通过（191 files）。
+  - `uv run --frozen pytest -n auto -q`：**1129 passed**（含新增 `tests/test_delivery_attention.py` 9 项用例，覆盖 7 天窗口、幂等知晓、`0026` 升降级及 404 检查）。
+  - 离线演练 `seekbell.services.{demo,runtime_demo,backup_demo}`：全部通过（`database_revision: 0026_attention_and_drop_manual`）。
   - `pnpm --dir frontend format:check && pnpm --dir frontend build`：通过（`vue-tsc` + `vite build`）。
-  - `pnpm --dir frontend test:operations && pnpm --dir frontend test:sending`：**14 passed**（operations 10/10 含新增桌面/移动恢复态与重置用例，sending 4/4）。
-- `python3 scripts/check_privacy.py`：通过（335 commits, 3274 historical blobs）。
+  - Playwright 11 套件共 **66 passed**（桌面+移动）：`test:sending` (4)、`test:history` (4)、`test:history-ui-fixes` (8)、`test:operations` (10)、`test:first-entry` (8)、`test:approved-ui` (8)、`test:workspace-stability` (8)、`test:ui` (8)、`test:backup` (2)、`test:retention` (2)、`test:collectors` (4)，含真实后端详情自动知晓闭环及行内原帖/单条/批量知晓验证。
+- 版本一致性与隐私检查：`python3 scripts/bump_version.py --check`（`Version 0.10.1 is consistent.`）与 `python3 scripts/check_privacy.py`（通过）。
 
 ## 已知限制
 
-- 改动仅在本地分支 `fix/delivery-recovery-loop` 工作区完成自动验证，尚未提交、未推送、未构建容器镜像，也未在用户 Docker VM + PassWall2 实机环境复验。
-- Webhook 渠道因无标准只读探活接口，故障空队列时依赖测试/手动重发/下次真实发送或手动重置恢复。
+- 改动仅在本地分支 `feat/attention-inbox-remove-resend` 工作区完成自动验证，尚未提交、推送、建 PR、升级版本号或发布容器镜像；也未在用户实机数据库升级 `0025 → 0026` 后验收。
+- `outbox.acknowledged_at` 仅控制“待关注”提醒，不会修改历史 `failed` 状态或删除记录。
 
 ## 下一步
 
-1. 推送 `fix/delivery-recovery-loop` 创建 PR 并通过全量 CI，自动合并至 `main` 触发 `v0.10.0` 正式版 Release 与 `latest` 双架构镜像发布，完成后向用户回报固定 Digest 与更新指引。
+1. 推送 `feat/attention-inbox-remove-resend` 创建 PR 并通过全量 CI，合并至 `main` 后创建 `v0.10.1` 正式版 Release 触发双架构镜像构建与 `latest` 更新，完成后回报固定 Digest 与更新指引。
 
 ## 授权
 
-已获用户明确授权：提交并合并通知渠道故障恢复闭环改动、发布 **`v0.10.0` 正式版** 并更新 **`latest`** 标签。
+已获用户明确授权：提交并合并本轮改动、发布 **`v0.10.1` 正式版** 并更新 **`latest`** 双架构镜像标签。
 
 ## 按需读取
 
-- `backend/seekbell/domain/delivery.py`、`backend/seekbell/notifiers/{http,smtp,registry}.py`、`backend/seekbell/services/{alerts,delivery,target_testing,operations}.py`、`backend/seekbell/api/management.py`、`frontend/src/pages/OperationsStatus.vue`、`frontend/src/components/ProblemDrawer.vue`、`tests/test_delivery_recovery.py`。
+- `backend/seekbell/migrations/versions/0026_attention_and_drop_manual.py`、`backend/seekbell/services/{history,overview,target_testing}.py`、`backend/seekbell/api/{history,sending}.py`、`frontend/src/pages/{Overview,Records,NotificationRecords}.vue`、`frontend/src/components/SendDialog.vue`、`tests/test_delivery_attention.py`。

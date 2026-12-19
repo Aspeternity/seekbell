@@ -596,6 +596,10 @@ main {
   color: #95712f;
   background: #faf3e6;
 }
+.small-badge.green {
+  color: #2f6f4f;
+  background: #ecf6f0;
+}
 .small-badge.neutral {
   background: #f2f4f6;
   color: #6f7885;

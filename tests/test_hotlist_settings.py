@@ -49,8 +49,9 @@ def test_hotlist_upgrade_is_atomic_and_preserves_every_old_column(tmp_path):
                     "VALUES ('nodeseek',1),('linuxdo',2)"
                 )
             )
-        # 0022 drops the unread last-cleanup columns; every other old column survives.
+        # 0022 drops unread last-cleanup columns; 0026 drops manual_deliveries.
         dropped = {("retention_policy", "last_run_at"), ("retention_policy", "last_counts")}
+        dropped_tables = {"alembic_version", "manual_deliveries"}
         columns = {
             table: [
                 column["name"]
@@ -58,7 +59,7 @@ def test_hotlist_upgrade_is_atomic_and_preserves_every_old_column(tmp_path):
                 if (table, column["name"]) not in dropped
             ]
             for table in inspect(engine).get_table_names()
-            if table != "alembic_version"
+            if table not in dropped_tables
         }
 
         def original_rows():
@@ -88,7 +89,7 @@ def test_hotlist_upgrade_is_atomic_and_preserves_every_old_column(tmp_path):
         assert original_rows() == before
         migrate(engine)
         migrate(engine)
-        assert schema_revision(engine) == "0025_runtime_state_cycles"
+        assert schema_revision(engine) == "0026_attention_and_drop_manual"
         assert original_rows() == before
         with Session(engine) as session:
             assert session.get(WebsiteInstallation, "nodeseek").hotlist_settings == {}

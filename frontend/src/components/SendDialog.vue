@@ -9,11 +9,9 @@ interface Preview {
   kind: string
   revision: number
   enabled: boolean
-  source_event_id: string | null
   title: string
-  uncertain: boolean
 }
-const props = defineProps<{ action: 'test' | 'resend'; id: string }>()
+const props = defineProps<{ id: string }>()
 const emit = defineEmits<{ close: []; complete: [path: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const preview = ref<Preview>()
@@ -33,8 +31,7 @@ const requestId = [
   hex.slice(16, 20),
   hex.slice(20),
 ].join('-')
-const base =
-  props.action === 'test' ? 'targets/' + props.id + '/test' : 'deliveries/' + props.id + '/resend'
+const base = 'targets/' + props.id + '/test'
 async function load() {
   loading.value = true
   error.value = ''
@@ -77,7 +74,7 @@ onMounted(() => {
         <Icon name="close" />
       </button>
     </div>
-    <h2>{{ action === 'test' ? '测试通知目标' : '手动重发这条通知？' }}</h2>
+    <h2>测试通知目标</h2>
     <p v-if="loading" role="status">正在读取当前目标配置…</p>
     <div v-if="error" class="form-errors" role="alert">
       <p>{{ error }}</p>
@@ -88,22 +85,10 @@ onMounted(() => {
         <strong>{{ preview.target_name }}</strong> · {{ kindLabels[preview.kind] }} · 配置版本
         {{ preview.revision }}
       </p>
-      <p v-if="action === 'test'">
-        将发送一条 SeekBell 测试消息。暂停目标也可测试；测试独立记录，不改变自动通知。
+      <p>
+        将发送一条 SeekBell
+        测试消息。暂停目标也可测试；测试独立记录，不改变自动通知，测试成功后将自动清除当前发送故障状态。
       </p>
-      <template v-else
-        ><p class="record-title">{{ preview.title }}</p>
-        <p>
-          使用当前目标配置发送原消息快照。保留原投递记录，不改变自动去重；手动重发单独留证，不自动重试。
-        </p>
-        <p class="warning-note">
-          {{
-            preview.uncertain
-              ? '原投递曾有结果未知，接收端可能已经收到；重发可能重复。'
-              : '接收端可能已经收到原通知，确认后将再次发送。'
-          }}
-        </p></template
-      >
       <p v-if="result" role="status" class="info-note">
         {{ resultLabels[result.result] || '结果已记录'
         }}{{ result.finished_at === null ? '；尝试尚未结束或曾被中断，请查看记录。' : '' }}
@@ -120,24 +105,11 @@ onMounted(() => {
         ><button
           v-if="result"
           class="button primary"
-          @click="
-            emit(
-              'complete',
-              '/operations/' + (action === 'test' ? 'tests' : 'manual') + '/' + result.id,
-            )
-          "
+          @click="emit('complete', '/operations/tests/' + result.id)"
         >
           查看记录</button
         ><button v-else class="button primary" :disabled="busy" @click="send">
-          {{
-            busy
-              ? '正在发送…'
-              : error
-                ? '查询或重试本次操作'
-                : action === 'test'
-                  ? '确认发送测试消息'
-                  : '确认手动重发'
-          }}
+          {{ busy ? '正在发送…' : error ? '查询或重试本次操作' : '确认发送测试消息' }}
         </button>
       </div>
       <p v-if="error" class="small-note">

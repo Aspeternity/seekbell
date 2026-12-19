@@ -24,7 +24,6 @@ from seekbell.db.models import (
     HotlistProbe,
     HotlistRuntimeState,
     HotlistSnapshot,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     OutboxContribution,
@@ -694,18 +693,6 @@ def _seed_two_sites_with_full_business_data(client: TestClient, engine, now: flo
                     delivered_at=now - 40,
                 )
             )
-            session.add(
-                ManualDelivery(
-                    id=f"manual-{site}",
-                    source_event_id=outbox_id,
-                    target_id=target_id,
-                    target_snapshot={"id": target_id, "name": "Webhook Target"},
-                    payload={"post": {"website_id": site}},
-                    started_at=now - 35,
-                    finished_at=now - 34,
-                    result="success",
-                )
-            )
             run = SourceRun(source_id=sid, at=now - 20, status="failure", code="timeout")
             session.add(run)
             session.flush()
@@ -786,7 +773,6 @@ def test_p0_05_option_b_full_delete_isolation_lease_guard_and_rollback(tmp_path)
         assert preview["counts"]["posts"] == 1
         assert preview["counts"]["rule_hits"] == 1
         assert preview["counts"]["outbox"] == 1
-        assert preview["counts"]["manual_deliveries"] == 1
         assert preview["counts"]["source_runs"] == 1
         assert preview["counts"]["hotlist_snapshots"] == 1
         assert preview["counts"]["seen_posts"] == 1
@@ -859,7 +845,6 @@ def test_p0_05_option_b_full_delete_isolation_lease_guard_and_rollback(tmp_path)
             assert session.get(Post, ("nodeseek", "10001")) is None
             assert session.get(SeenPost, ("nodeseek", "10001")) is None
             assert session.get(Outbox, "outbox-nodeseek") is None
-            assert session.get(ManualDelivery, "manual-nodeseek") is None
             assert session.get(HotlistSnapshot, ("nodeseek", "bimg", "realtime")) is None
             assert session.get(SystemState, "source:nodeseek-rss") is None
             assert (
@@ -877,7 +862,6 @@ def test_p0_05_option_b_full_delete_isolation_lease_guard_and_rollback(tmp_path)
             assert session.get(Post, ("linuxdo", "20001")) is not None
             assert session.get(SeenPost, ("linuxdo", "20001")) is not None
             assert session.get(Outbox, "outbox-linuxdo") is not None
-            assert session.get(ManualDelivery, "manual-linuxdo") is not None
             assert session.get(HotlistSnapshot, ("linuxdo", "linuxdo-rss", "hot")) is not None
             assert session.get(SystemState, "source:linuxdo-rss").fault is True
             assert session.get(NotificationTarget, target_id) is not None
@@ -985,7 +969,7 @@ def test_rc1_0024_historical_database_upgrades_cleanly_to_rc2_0025(tmp_path):
         # Clean upgrade + idempotent re-run
         migrate(engine)
         migrate(engine)
-        assert schema_revision(engine) == "0025_runtime_state_cycles"
+        assert schema_revision(engine) == "0026_attention_and_drop_manual"
 
         with Session(engine) as session:
             # Existing alert delivery survived system_events rebuild!
@@ -1101,7 +1085,7 @@ def test_rc2_0025_backup_and_restore_preserves_state_cycles_closed_faults_and_bu
 
     restored_engine = create_database_engine(dst_settings)
     try:
-        assert schema_revision(restored_engine) == "0025_runtime_state_cycles"
+        assert schema_revision(restored_engine) == "0026_attention_and_drop_manual"
         with Session(restored_engine) as session:
             st = session.get(SourceState, "linuxdo-rss")
             assert st.state_generation == 2 and st.state_reset_reason == "manual_reset"

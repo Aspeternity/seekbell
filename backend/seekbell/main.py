@@ -32,7 +32,6 @@ from seekbell.collectors.manager import CollectionEngineManager
 from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     TargetTestAttempt,
@@ -50,10 +49,10 @@ from seekbell.services.backup_schedule import BackupScheduler
 from seekbell.services.backups import remove_leftovers
 from seekbell.services.crash_records import CrashRecords
 from seekbell.services.hotlists import HotlistService
-from seekbell.services.manual_sending import ConfiguredTargetTesting, ManualSending
 from seekbell.services.overview_preferences import hotlist_catalog
 from seekbell.services.request_budget import WebsiteRequestBudget
 from seekbell.services.runtime import Runtime
+from seekbell.services.target_testing import ConfiguredTargetTesting
 
 
 def stored_credentials(session):
@@ -68,7 +67,7 @@ def stored_credentials(session):
         # Deleting the last current config must not silently reconstruct a key
         # beside retained encrypted delivery evidence. One snapshot verifies
         # the same installation key without scanning the full history.
-        for model in (Outbox, TargetTestAttempt, ManualDelivery, AlertDelivery):
+        for model in (Outbox, TargetTestAttempt, AlertDelivery):
             snapshot = session.scalar(
                 select(model.target_snapshot)
                 .where(model.target_snapshot["config_ciphertext"].as_string().is_not(None))
@@ -167,7 +166,6 @@ def create_app(
                 app.state.hotlists.bind_loop(asyncio.get_running_loop())
             stack.push_async_callback(app.state.hotlists.aclose)
             app.state.target_testing = ConfiguredTargetTesting(engine, registry.notifiers)
-            app.state.manual_sending = ManualSending(engine, registry.notifiers)
             app.state.alert_notifiers = registry.notifiers
             app.state.sending_gate = asyncio.Semaphore(2)
             app.state.runtime = runtime

@@ -2,7 +2,14 @@
 import AppSelect from '../components/AppSelect.vue'
 import { computed, ref, watch } from 'vue'
 import Icon from '../components/Icon.vue'
-import { state, formatTime, channelMeta } from '../store'
+import {
+  state,
+  formatTime,
+  channelMeta,
+  acknowledgeDelivery,
+  acknowledgeAllFailedDeliveries,
+  notify,
+} from '../store'
 import {
   historyGet,
   useRemote,
@@ -11,9 +18,8 @@ import {
   kindLabels,
   resultClass,
 } from '../history'
-import type { DeliveryRecord, DeliveryDetail, TestRecord, ManualRecord } from '../history'
+import type { DeliveryRecord, DeliveryDetail, TestRecord } from '../history'
 import Pagination from '../components/Pagination.vue'
-import SendDialog from '../components/SendDialog.vue'
 import DateFilter from '../components/DateFilter.vue'
 import type { HistoryDateRange } from '../dateRange'
 import {
@@ -24,19 +30,42 @@ import {
 } from '../recordQueries'
 import ReadRegion from '../components/ReadRegion.vue'
 const props = withDefaults(
-  defineProps<{ tab?: string; recordId?: string; prepared?: boolean; initialTarget?: string }>(),
+  defineProps<{
+    tab?: string
+    recordId?: string
+    prepared?: boolean
+    initialTarget?: string
+    initialStatus?: string
+  }>(),
   { tab: 'deliveries' },
 )
 const emit = defineEmits<{ navigate: [path: string] }>()
+const allowedInitialStatuses = new Set([
+  'all',
+  'attention',
+  'pending',
+  'retry',
+  'leased',
+  'sent',
+  'failed',
+  'cancelled',
+])
 const q = ref(''),
-  status = ref('all'),
+  status = ref(
+    props.tab === 'deliveries' &&
+      props.initialStatus &&
+      allowedInitialStatuses.has(props.initialStatus)
+      ? props.initialStatus
+      : 'all',
+  ),
   target = ref(props.initialTarget || ''),
   dateRange = ref<HistoryDateRange>(null),
   uncertain = ref('all'),
   page = ref(1)
-const resendOpen = ref(false)
 const attemptPage = ref(1),
   taskPage = ref(1)
+const acknowledging = ref(new Set<string>())
+const acknowledgingAll = ref(false)
 watch([q, status, target, dateRange, uncertain], () => (page.value = 1), { flush: 'sync' })
 const filters = () => ({
   q: q.value,
@@ -53,11 +82,22 @@ const options = useRemote(loadRecordOptions, () => [], {
 })
 const listing = useRemote(
   () => (props.recordId ? Promise.resolve(undefined) : loadRecordList(props.tab, filters())),
-  () => [props.recordId, props.tab, filters()],
+  () => [
+    props.recordId,
+    props.tab,
+    q.value,
+    status.value,
+    target.value,
+    dateRange.value,
+    uncertain.value,
+    page.value,
+    state.settings.timezone,
+  ],
   {
     cacheKey: () => (props.recordId ? undefined : recordListKey(props.tab, filters())),
     debounce: () => q.value,
     keepPrevious: true,
+    scope: () => props.tab,
     prepared: props.prepared,
   },
 )
@@ -80,31 +120,90 @@ const detail = useRemote(
 const testDetail = useRemote(
   () =>
     props.recordId && props.tab !== 'deliveries'
-      ? historyGet<TestRecord | ManualRecord>(props.tab + '/' + props.recordId, {
-          task_page: taskPage.value,
-        })
+      ? historyGet<TestRecord>(props.tab + '/' + props.recordId)
       : Promise.resolve(undefined),
-  () => [props.recordId, props.tab, taskPage.value],
+  () => [props.recordId, props.tab],
   {
     cacheKey: () =>
-      props.recordId
-        ? JSON.stringify(['record:detail', props.tab, props.recordId, taskPage.value])
-        : undefined,
+      props.recordId ? JSON.stringify(['record:detail', props.tab, props.recordId]) : undefined,
   },
 )
 const detailRead = computed(() => (props.tab === 'deliveries' ? detail : testDetail))
-const time = (at: number | null) =>
-  at === null ? '未记录' : formatTime(new Date(at * 1000).toISOString())
-const value = (row: DeliveryRecord | TestRecord | ManualRecord) =>
-  'status' in row ? row.status : row.result
-const label = (row: DeliveryRecord | TestRecord | ManualRecord) =>
+const unackedFailed = computed(() =>
+  props.tab === 'deliveries' ? (listing.data.value?.unacknowledged_failed ?? 0) : 0,
+)
+const time = (at: number | null | undefined) =>
+  at == null ? '未记录' : formatTime(new Date(at * 1000).toISOString())
+const value = (row: DeliveryRecord | TestRecord) => ('status' in row ? row.status : row.result)
+const label = (row: DeliveryRecord | TestRecord) =>
   'status' in row ? deliveryLabels[row.status] : resultLabels[row.result] || '历史结果未记录'
-const title = (row: DeliveryRecord | TestRecord | ManualRecord) =>
+const title = (row: DeliveryRecord | TestRecord) =>
   'title' in row ? row.title : row.target_name + ' · 目标测试'
-const created = (row: DeliveryRecord | TestRecord | ManualRecord) =>
+const created = (row: DeliveryRecord | TestRecord) =>
   'created_at' in row ? row.created_at : row.started_at
 const channelStyle = (kind: string) =>
   channelMeta[kind as keyof typeof channelMeta] || { icon: 'send', color: 'blue' }
+
+const autoAcked = new Set<string>()
+async function markAcknowledged(id: string, options: { silent?: boolean } = {}) {
+  const silent = !!options.silent
+  if (acknowledging.value.has(id)) return
+  const next = new Set(acknowledging.value)
+  next.add(id)
+  acknowledging.value = next
+  try {
+    const res = await acknowledgeDelivery(id)
+    if (!silent && res.acknowledged) notify('已标记为已知晓。')
+  } catch (error) {
+    if (!silent) notify((error as Error).message)
+  } finally {
+    const cleaned = new Set(acknowledging.value)
+    cleaned.delete(id)
+    acknowledging.value = cleaned
+  }
+}
+
+async function markAllAcknowledged() {
+  if (acknowledgingAll.value) return
+  acknowledgingAll.value = true
+  try {
+    const res = await acknowledgeAllFailedDeliveries()
+    notify(
+      res.acknowledged
+        ? `已将 ${res.acknowledged} 条失败投递标为已知晓。`
+        : '当前没有待关注的失败投递。',
+    )
+  } catch (error) {
+    notify((error as Error).message)
+  } finally {
+    acknowledgingAll.value = false
+  }
+}
+
+function maybeAckOnInspect(record: DeliveryRecord | TestRecord) {
+  if ('status' in record && record.status === 'failed' && record.needs_attention) {
+    void markAcknowledged(record.id, { silent: true })
+  }
+}
+
+// Viewing a failed delivery detail counts as acknowledging it automatically.
+watch(
+  () => detail.data.value,
+  (row) => {
+    if (
+      row &&
+      row.status === 'failed' &&
+      row.needs_attention &&
+      !row.acknowledged_at &&
+      !autoAcked.has(row.id)
+    ) {
+      autoAcked.add(row.id)
+      void acknowledgeDelivery(row.id).catch(() => {})
+    }
+  },
+  { immediate: true },
+)
+
 function clear() {
   q.value = ''
   status.value = 'all'
@@ -116,9 +215,7 @@ function clear() {
 <template>
   <template v-if="recordId">
     <button class="back-link" @click="emit('navigate', '/operations/' + tab)">
-      <Icon name="back" :size="17" />返回{{
-        tab === 'tests' ? '测试记录' : tab === 'manual' ? '手动重发记录' : '投递记录'
-      }}
+      <Icon name="back" :size="17" />返回{{ tab === 'tests' ? '测试记录' : '投递记录' }}
     </button>
     <ReadRegion
       :loading="detailRead.loading.value"
@@ -133,7 +230,7 @@ function clear() {
           <section class="page-heading">
             <div>
               <p class="eyebrow">EVERY DELIVERY, ACCOUNTED FOR</p>
-              <h1 tabindex="-1">{{ tab === 'manual' ? '手动重发详情' : '目标测试详情' }}</h1>
+              <h1 tabindex="-1">目标测试详情</h1>
               <p class="subtitle">
                 {{ testDetail.data.value.target_name }} ·
                 {{ time(testDetail.data.value.started_at) }}
@@ -172,47 +269,8 @@ function clear() {
                   <dd class="mono">{{ testDetail.data.value.id }}</dd>
                 </div>
               </dl>
-              <template v-if="'source_event_id' in testDetail.data.value">
-                <h2 class="record-title">{{ testDetail.data.value.title }}</h2>
-                <p class="small-note">
-                  使用当前目标配置快照 · 版本
-                  {{
-                    testDetail.data.value.target_revision
-                  }}；独立手动重发，不改变自动去重、不自动重试。
-                </p>
-                <p class="article-summary">
-                  {{ testDetail.data.value.post.summary ?? '摘要缺失' }}
-                </p>
-                <p
-                  v-for="(task, i) in testDetail.data.value.tasks.items"
-                  :key="i"
-                  class="small-note"
-                >
-                  {{ task.name }} · 版本 {{ task.version }}
-                </p>
-                <Pagination
-                  :page="taskPage"
-                  :total="testDetail.data.value.tasks.total"
-                  :page-size="testDetail.data.value.tasks.page_size"
-                  label="重发任务"
-                  @change="(v) => (taskPage = v)"
-                />
-                <button
-                  v-if="testDetail.data.value.source_exists"
-                  class="button"
-                  @click="
-                    emit(
-                      'navigate',
-                      '/operations/deliveries/' + testDetail.data.value.source_event_id,
-                    )
-                  "
-                >
-                  查看原投递
-                </button>
-                <p v-else class="small-note">原投递已清理，独立重发快照仍保留。</p>
-              </template>
-              <p v-else class="small-note">
-                独立目标测试不计入帖子自动投递账本。此页面只读取已保存结果，不运行或重发测试。
+              <p class="small-note">
+                独立目标测试不计入帖子自动投递账本。此页面只读取已保存结果，不运行测试。
               </p>
               <p
                 v-if="
@@ -248,7 +306,7 @@ function clear() {
                 </li>
               </ol>
               <p class="small-note">
-                独立测试与手动重发分别留存，不进入自动去重账本；结果未知时接收端可能已经收到。
+                独立测试单独留存，不进入自动去重账本；结果未知时接收端可能已经收到。
               </p>
             </aside>
           </div>
@@ -262,13 +320,14 @@ function clear() {
               <h1 tabindex="-1">投递详情</h1>
               <p class="subtitle">自动投递意图 · {{ time(detail.data.value.created_at) }}</p>
             </div>
-            <button
-              v-if="['sent', 'failed', 'cancelled'].includes(detail.data.value.status)"
+            <a
+              v-if="detail.data.value.post.original_url"
               class="button primary"
-              @click="resendOpen = true"
+              :href="detail.data.value.post.original_url"
+              target="_blank"
+              rel="noopener noreferrer"
+              >打开原帖 ↗</a
             >
-              <Icon name="refresh" :size="16" />手动重发</button
-            ><span v-else class="small-badge neutral">原投递尚未结束</span>
           </section>
           <div class="detail-layout">
             <div class="side-stack">
@@ -317,6 +376,10 @@ function clear() {
                     <dt>渠道接受回执时间</dt>
                     <dd>{{ time(detail.data.value.receipt_at) }}</dd>
                   </div>
+                  <div v-if="detail.data.value.acknowledged_at !== null">
+                    <dt>已知晓时间</dt>
+                    <dd>{{ time(detail.data.value.acknowledged_at) }}</dd>
+                  </div>
                   <div class="wide">
                     <dt>事件标识</dt>
                     <dd class="mono">{{ detail.data.value.id }}</dd>
@@ -333,7 +396,6 @@ function clear() {
                   查看关联内容<Icon name="arrow" :size="15" />
                 </button>
                 <p v-else class="small-note">原内容记录已清理，投递快照仍保留。</p>
-                <p class="small-note">读取详情不会发送通知；显式确认后才运行独立重发。</p>
                 <div class="subtle-divider" />
                 <h3 class="section-subtitle">消息内容快照</h3>
                 <p class="article-summary">
@@ -359,24 +421,20 @@ function clear() {
                 <h3 class="section-subtitle">消息任务快照</h3>
                 <div
                   v-for="task in detail.data.value.tasks.items"
-                  :key="task.id + ':' + task.version"
-                  class="snapshot-task"
+                  :key="task.id + task.version"
+                  class="task-snap"
                 >
-                  <Icon name="layers" :size="16" /><button
-                    v-if="!task.deleted"
-                    class="text-link"
-                    @click="emit('navigate', '/task/' + task.id)"
-                  >
-                    {{ task.name }}</button
-                  ><span v-else>{{ task.name }} · 已删除</span
-                  ><small>版本 {{ task.version }}</small>
+                  <strong
+                    >{{ task.name
+                    }}<span v-if="task.deleted" class="small-badge neutral">已删除</span></strong
+                  ><span>版本 {{ task.version }}</span>
                 </div>
-                <p v-if="!detail.data.value.tasks.total" class="small-note">旧记录没有任务快照。</p>
+                <p v-if="!detail.data.value.tasks.total" class="small-note">无任务快照记录。</p>
                 <Pagination
                   :page="taskPage"
                   :total="detail.data.value.tasks.total"
                   :page-size="detail.data.value.tasks.page_size"
-                  label="发送任务"
+                  label="关联任务"
                   @change="(v) => (taskPage = v)"
                 />
               </section>
@@ -430,12 +488,18 @@ function clear() {
           v-model="status"
           class="record-result-filter"
           aria-label="投递状态筛选"
-          :options="[
-            { value: 'all', label: '全部状态' },
-            ...Object.entries(tab === 'deliveries' ? deliveryLabels : resultLabels)
-              .filter(([value]) => tab !== 'manual' || value !== 'in_progress')
-              .map(([value, label]) => ({ value, label })),
-          ]"
+          :options="
+            tab === 'deliveries'
+              ? [
+                  { value: 'all', label: '全部状态' },
+                  { value: 'attention', label: '待关注' },
+                  ...Object.entries(deliveryLabels).map(([value, label]) => ({ value, label })),
+                ]
+              : [
+                  { value: 'all', label: '全部状态' },
+                  ...Object.entries(resultLabels).map(([value, label]) => ({ value, label })),
+                ]
+          "
         />
         <AppSelect
           v-model="target"
@@ -461,6 +525,21 @@ function clear() {
           ]"
         />
         <DateFilter v-model="dateRange" label="记录日期" />
+      </div>
+      <div v-if="tab === 'deliveries' && unackedFailed > 0" class="attention-banner">
+        <Icon name="alert" :size="16" />
+        <span>
+          近 7 天有 {{ unackedFailed }} 条失败投递待关注（打开详情或原帖将自动标为已知晓，超过 7
+          天自动退出）。
+        </span>
+        <button
+          type="button"
+          class="button small"
+          :disabled="acknowledgingAll"
+          @click="markAllAcknowledged"
+        >
+          {{ acknowledgingAll ? '处理中…' : '全部标为已知晓' }}
+        </button>
       </div>
       <ReadRegion
         :loading="listing.loading.value || options.loading.value"
@@ -495,16 +574,36 @@ function clear() {
               </p>
               <p v-if="record.error_code">错误代码：{{ record.error_code }}</p>
             </div>
-            <span class="result-pill" :class="resultClass(value(record))">{{
-              record.kind === 'smtp' && value(record) === 'sent' ? '服务器已接受' : label(record)
-            }}</span>
-            <button
-              class="icon-button"
-              :aria-label="'查看投递' + record.id"
-              @click="emit('navigate', '/operations/' + tab + '/' + record.id)"
-            >
-              <Icon name="arrow" :size="17" />
-            </button>
+            <div class="delivery-row-actions">
+              <a
+                v-if="'original_url' in record && record.original_url"
+                class="text-link delivery-inline-link"
+                :href="record.original_url"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click="maybeAckOnInspect(record)"
+                >原帖 ↗</a
+              >
+              <button
+                v-if="'status' in record && record.status === 'failed' && record.needs_attention"
+                type="button"
+                class="button small"
+                :disabled="acknowledging.has(record.id)"
+                @click="markAcknowledged(record.id)"
+              >
+                {{ acknowledging.has(record.id) ? '处理中…' : '已知晓' }}
+              </button>
+              <span class="result-pill" :class="resultClass(value(record))">{{
+                record.kind === 'smtp' && value(record) === 'sent' ? '服务器已接受' : label(record)
+              }}</span>
+              <button
+                class="icon-button"
+                :aria-label="'查看投递' + record.id"
+                @click="emit('navigate', '/operations/' + tab + '/' + record.id)"
+              >
+                <Icon name="arrow" :size="17" />
+              </button>
+            </div>
           </article>
           <div v-if="!listing.data.value.total" class="empty-state">
             <Icon name="inbox" :size="32" />
@@ -522,16 +621,31 @@ function clear() {
         </template>
       </ReadRegion></section
   ></template>
-  <SendDialog
-    v-if="resendOpen && recordId"
-    action="resend"
-    :id="recordId"
-    @close="resendOpen = false"
-    @complete="
-      (path) => {
-        resendOpen = false
-        emit('navigate', path)
-      }
-    "
-  />
 </template>
+<style scoped>
+.attention-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border);
+  background: #fdf7ec;
+  color: #8a5a0b;
+  font-size: 13px;
+}
+.attention-banner span {
+  flex: 1 1 240px;
+}
+.delivery-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.delivery-inline-link {
+  font-size: 13px;
+  white-space: nowrap;
+}
+</style>

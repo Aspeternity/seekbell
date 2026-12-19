@@ -2,7 +2,6 @@ import { ref, shallowRef } from 'vue'
 
 export interface NotificationCounts {
   deliveries: number
-  manual: number
   tests: number
 }
 export const notificationCounts = shallowRef<NotificationCounts>()

@@ -113,12 +113,5 @@ function completed(path: string) {
     :target="deletingTarget"
     @close="deletingTarget = undefined"
   />
-  <SendDialog
-    v-if="testId"
-    :key="testId"
-    action="test"
-    :id="testId"
-    @close="testId = ''"
-    @complete="completed"
-  />
+  <SendDialog v-if="testId" :key="testId" :id="testId" @close="testId = ''" @complete="completed" />
 </template>

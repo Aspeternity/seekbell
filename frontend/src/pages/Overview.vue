@@ -196,11 +196,23 @@ await untilShown(remote.ready)
         <article class="stat-card">
           <div class="stat-label">待关注的投递<Icon name="alert" :size="18" /></div>
           <div class="stat-value" data-testid="overview-attention">
-            {{ attentionCount }}<span>次</span><span class="small-badge amber">需关注</span>
+            {{ attentionCount }}<span>次</span
+            ><span v-if="attentionCount > 0" class="small-badge amber">需关注</span
+            ><span v-else class="small-badge green">正常</span>
           </div>
           <p>
-            <button class="text-link" @click="emit('navigate', '/operations/deliveries')">
-              查看运行中心的通知记录
+            <button
+              class="text-link"
+              @click="
+                emit(
+                  'navigate',
+                  attentionCount > 0
+                    ? '/operations/deliveries?status=attention'
+                    : '/operations/deliveries',
+                )
+              "
+            >
+              {{ attentionCount > 0 ? '查看待关注的投递' : '查看运行中心的通知记录' }}
             </button>
           </p>
         </article>
