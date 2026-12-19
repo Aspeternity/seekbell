@@ -85,6 +85,9 @@ export interface TargetRow {
   name: string
   kind: string
   status: 'enabled' | 'paused' | 'unconfigured'
+  fault?: boolean
+  recovered_at?: number | null
+  reset_at?: number | null
   queue: { pending: number; retry: number; earliest_at: number | null }
   sending: number
   expired_leases: number

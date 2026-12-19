@@ -40,7 +40,7 @@ class HTTPNotifier:
             transport=transport,
             trust_env=False,
             follow_redirects=False,
-            timeout=httpx.Timeout(8, connect=3),
+            timeout=httpx.Timeout(9, connect=6),
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
         )
 
@@ -132,4 +132,64 @@ class HTTPNotifier:
                     retry = retry_after_seconds(str(retry), time.time())
                     wait = max(wait or 0, retry or 0)
                 return result_for_code(code, retry_after=wait, prefix=self.kind)
+        return SendResult(status="unknown", code="invalid_response")
+
+    async def probe(self, config: dict) -> SendResult | None:
+        """Read-only probe to recover from transient connection faults without sending."""
+        if self.kind not in ("telegram", "bark"):
+            return None
+        headers = {"Accept-Encoding": "identity"}
+        if self.kind == "telegram":
+            url = config["base_url"] + "/bot" + config["bot_token"] + "/getMe"
+        else:
+            url = config["base_url"] + "/ping"
+        try:
+            request = self.client.build_request("GET", url, headers=headers)
+            request.headers.pop("cookie", None)
+            response = await self.client.send(request, stream=True, follow_redirects=False)
+            try:
+                wait = retry_after_seconds(response.headers.get("Retry-After"), time.time())
+                if not 200 <= response.status_code < 300:
+                    return result_for_code(response.status_code, retry_after=wait)
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    return SendResult(status="unknown", code="unexpected_response_encoding")
+                data = bytearray()
+                async for part in response.aiter_bytes(chunk_size=8192):
+                    data.extend(part)
+                    if len(data) > MAX_RESPONSE_BYTES:
+                        return SendResult(status="unknown", code="response_too_large")
+                try:
+                    value = json.loads(data)
+                except (ValueError, UnicodeError, RecursionError):
+                    return SendResult(status="unknown", code="invalid_response")
+                if not isinstance(value, dict):
+                    return SendResult(status="unknown", code="invalid_response")
+                return self._probe_result(value, wait)
+            finally:
+                await response.aclose()
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+            return SendResult(status="transient_error", code="http_connect")
+        except httpx.TransportError:
+            return SendResult(status="unknown", code="http_result_unknown")
+
+    def _probe_result(self, value: dict, wait: float | None) -> SendResult:
+        if self.kind == "bark":
+            code = value.get("code")
+            if type(code) is int and code == 200:
+                return SendResult(status="success", code="bark_accepted")
+            if type(code) is int and 400 <= code <= 599:
+                return result_for_code(code, retry_after=wait, prefix="bark")
+            return SendResult(status="unknown", code="invalid_response")
+        if value.get("ok") is True and isinstance(value.get("result"), dict):
+            return SendResult(status="success", code="telegram_accepted")
+        if value.get("ok") is False:
+            code = value.get("error_code", 400)
+            if type(code) is not int or not 400 <= code <= 599:
+                return SendResult(status="unknown", code="invalid_response")
+            parameters = value.get("parameters")
+            retry = parameters.get("retry_after") if isinstance(parameters, dict) else None
+            if type(retry) in (int, float):
+                retry = retry_after_seconds(str(retry), time.time())
+                wait = max(wait or 0, retry or 0)
+            return result_for_code(code, retry_after=wait, prefix="telegram")
         return SendResult(status="unknown", code="invalid_response")

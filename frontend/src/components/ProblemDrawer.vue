@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { engineShortLabel, formatTimingBreakdown } from '../collectors'
 import Icon from './Icon.vue'
 import ReadRegion from './ReadRegion.vue'
-import { request } from '../store'
+import { confirmAction, notify, request, resetOperationsTarget } from '../store'
 import { useRemote, resultLabels } from '../history'
 import {
   elapsed,
@@ -17,7 +17,7 @@ import {
   type ProblemDetail,
 } from '../operations'
 const props = defineProps<{ eventId: string | null; problem?: Problem }>()
-const emit = defineEmits<{ close: []; navigate: [path: string] }>()
+const emit = defineEmits<{ close: []; navigate: [path: string]; changed: [] }>()
 const panel = ref<HTMLDialogElement>()
 const detail = useRemote(
   () =>
@@ -83,6 +83,42 @@ const verifyPath = computed(() => {
   return ''
 })
 const verifyKind = computed(() => record.value?.verify?.kind ?? guide.value?.verify ?? null)
+const resettingTarget = ref(false)
+const deliveryTargetId = computed(() => {
+  if (record.value?.verify?.kind === 'target_test' && record.value.verify.target_id)
+    return record.value.verify.target_id
+  if (props.problem?.kind === 'delivery' && props.problem.key.startsWith('delivery:'))
+    return props.problem.key.slice('delivery:'.length)
+  return ''
+})
+const canResetTarget = computed(
+  () =>
+    !!deliveryTargetId.value &&
+    (record.value ? record.value.status === 'ongoing' : props.problem?.kind === 'delivery'),
+)
+function resetTarget() {
+  const targetId = deliveryTargetId.value
+  if (!targetId || resettingTarget.value) return
+  confirmAction(
+    `重置「${label.value}」的故障状态？`,
+    '将归档当前活动故障记录（历史中标记为“已归档 · 手动重置状态”），不发送测试消息，也不改变已有的投递记录和去重账本。若后续发送仍失败，会重新记录新故障。',
+    async () => {
+      if (resettingTarget.value) return
+      resettingTarget.value = true
+      try {
+        await resetOperationsTarget(targetId)
+        notify('已归档当前通知目标故障状态。')
+        emit('changed')
+        close()
+      } catch (error) {
+        notify((error as Error).message)
+      } finally {
+        resettingTarget.value = false
+      }
+    },
+    '确认重置状态',
+  )
+}
 const alertPhases: Record<string, string> = {
   fault: '故障通知',
   reminder: '仍未恢复提醒',
@@ -191,19 +227,30 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
           </section>
           <section v-if="verifyKind" class="drawer-section">
             <h3>验证</h3>
-            <button
-              v-if="verifyPath"
-              class="button primary problem-verify"
-              @click="follow(verifyPath)"
-            >
-              {{ verifyKind === 'rss_test' ? '打开连接测试' : '打开目标配置' }}
-            </button>
+            <div class="problem-verify-actions">
+              <button
+                v-if="verifyPath"
+                class="button primary problem-verify"
+                @click="follow(verifyPath)"
+              >
+                {{ verifyKind === 'rss_test' ? '打开连接测试' : '打开目标配置' }}
+              </button>
+              <button
+                v-if="canResetTarget"
+                type="button"
+                class="button"
+                :disabled="resettingTarget"
+                @click="resetTarget"
+              >
+                {{ resettingTarget ? '重置中…' : '手动重置状态' }}
+              </button>
+            </div>
             <p class="small-note">
               <template v-if="verifyKind === 'rss_test'">
                 连接测试只检查连接和解析，不入库、不发通知。修好后无需操作，下一轮采集成功时自动标记恢复。
               </template>
               <template v-else-if="verifyKind === 'target_test'">
-                目标测试会真实发送一条消息。测试通过后显示“等待验证”，下次真实发送成功时自动标记恢复。
+                目标测试或手动重发使用当前配置发送成功后，会自动标记恢复。对于临时网络问题，队列为空时后台也会低频只读探活（不发消息）自动恢复。
               </template>
               <template v-else>重启容器后，后台服务恢复运行即标记恢复。</template>
             </p>
@@ -277,8 +324,14 @@ onBeforeUnmount(() => document.body.classList.remove('website-panel-open'))
   margin: 0;
   padding-left: 18px;
 }
-.problem-verify {
+.problem-verify-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 8px;
+}
+.problem-verify {
+  margin-bottom: 0;
 }
 .problem-log {
   display: grid;

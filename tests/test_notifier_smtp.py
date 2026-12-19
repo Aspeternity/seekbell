@@ -5,7 +5,7 @@ import threading
 
 import pytest
 from seekbell.notifiers.configs import validate_config
-from seekbell.notifiers.smtp import SMTPNotifier
+from seekbell.notifiers.smtp import SMTP_TIMEOUT, SMTPNotifier
 
 from tests.notifier_helpers import CONFIGS, payload
 
@@ -41,7 +41,7 @@ class SMTPServer:
 def install(monkeypatch, server):
     def factory(host, port, **kwargs):
         assert host == "mail.example.invalid" and 0 < port <= 65535
-        assert kwargs["timeout"] == 3
+        assert kwargs["timeout"] == SMTP_TIMEOUT
         if "context" in kwargs:
             assert kwargs["context"].check_hostname
             assert kwargs["context"].verify_mode == ssl.CERT_REQUIRED

@@ -28,9 +28,15 @@ from seekbell.db.models import (
     Website,
     WebsiteInstallation,
 )
-from seekbell.services.alerts import CLOSE_REASON_LABELS, next_round_seconds, object_active
+from seekbell.services.alerts import (
+    CLOSE_REASON_LABELS,
+    close_fault,
+    next_round_seconds,
+    object_active,
+)
 from seekbell.services.backup_schedule import COMPONENT as BACKUP_COMPONENT
 from seekbell.services.collectors import resolve_hotlist_engine, website_engine_settings
+from seekbell.services.delivery import NON_PROBEABLE_CODES, PROBEABLE_KINDS
 from seekbell.services.disk import COMPONENT as DISK_COMPONENT
 from seekbell.services.fault_guide import (
     ACTION,
@@ -325,6 +331,14 @@ def _targets(session, at):
             .join(newest, newest.c.id == DeliveryAttempt.id)
         )
     }
+    faults = {
+        state.component.partition(":")[2]: state
+        for state in session.scalars(
+            select(SystemState).where(
+                SystemState.component.startswith("delivery:", autoescape=True)
+            )
+        )
+    }
     rows = []
     for target in session.scalars(
         select(NotificationTarget)
@@ -332,6 +346,32 @@ def _targets(session, at):
         .order_by(NotificationTarget.name, NotificationTarget.id)
     ):
         attempt = latest.get(target.id)
+        state = faults.get(target.id)
+        # If the channel fault was already recovered or manually reset after the last failed
+        # automatic attempt, distinguish verified recovery from manual reset without faking either.
+        recovered_at = None
+        reset_at = None
+        if (
+            state is not None
+            and not state.fault
+            and attempt is not None
+            and attempt.result != "success"
+            and state.updated_at >= (attempt.finished_at or 0)
+        ):
+            terminal_phase = session.scalar(
+                select(SystemEvent.phase)
+                .where(
+                    SystemEvent.component == state.component,
+                    SystemEvent.generation == state.generation,
+                    SystemEvent.phase.in_(("recovery", "closed")),
+                )
+                .order_by(SystemEvent.at.desc(), SystemEvent.id.desc())
+                .limit(1)
+            )
+            if terminal_phase == "closed":
+                reset_at = state.updated_at
+            else:
+                recovered_at = state.updated_at
         rows.append(
             {
                 "id": target.id,
@@ -344,6 +384,9 @@ def _targets(session, at):
                     if target.enabled
                     else "paused"
                 ),
+                "fault": bool(state and state.fault),
+                "recovered_at": recovered_at,
+                "reset_at": reset_at,
                 "queue": queues.get(target.id, {"pending": 0, "retry": 0, "earliest_at": None}),
                 "sending": sending.get(target.id, 0),
                 "expired_leases": expired.get(target.id, 0),
@@ -604,8 +647,8 @@ def _source_handling(session, key, guide, at):
     }
 
 
-def _delivery_handling(session, key, guide, since):
-    """`observe` only clears a fault on the next real success, so judge the rest here."""
+def _delivery_handling(session, key, guide, since, *, code=None):
+    """Judge active delivery fault state alongside config revisions, open retries, and probes."""
     target = session.get(NotificationTarget, key)
     outcome = {"status": VERIFYING, "next_attempt_at": None, "failures": None}
     tested = session.scalar(
@@ -616,7 +659,7 @@ def _delivery_handling(session, key, guide, since):
         )
     )
     if tested is not None:
-        return {**outcome, "hint": "目标测试已通过，下次真实发送成功后恢复"}
+        return {**outcome, "hint": "目标测试已通过，下次发送成功后自动恢复"}
     revision = session.scalar(
         select(Outbox.target_snapshot["revision"].as_integer())
         .join(DeliveryAttempt, DeliveryAttempt.event_id == Outbox.id)
@@ -625,12 +668,12 @@ def _delivery_handling(session, key, guide, since):
         .limit(1)
     )
     if revision is not None and revision < target.revision:
-        return {**outcome, "hint": "配置已在故障后修改，下次真实发送成功后恢复"}
+        return {**outcome, "hint": "配置已在故障后修改，执行目标测试或下次发送成功后恢复"}
     if guide.handling == ACTION:
         return {
             **outcome,
             "status": ACTION,
-            "hint": "修改目标配置后，下次发送成功时恢复",
+            "hint": "修改目标配置后，执行目标测试或等待下次发送成功恢复",
         }
     earliest = session.scalar(
         select(func.min(Outbox.available_at)).where(
@@ -638,15 +681,65 @@ def _delivery_handling(session, key, guide, since):
         )
     )
     if earliest is None:
-        return {**outcome, "hint": "已没有待重试的消息，下次发送成功后恢复"}
+        if (
+            target is not None
+            and target.kind in PROBEABLE_KINDS
+            and code not in NON_PROBEABLE_CODES
+        ):
+            return {
+                **outcome,
+                "hint": "已没有待重试的消息，后台将定期低频探活，也可通过目标测试或重发立即恢复",
+            }
+        return {
+            **outcome,
+            "hint": "已没有待重试的消息，可通过目标测试、重发或下次自动发送成功恢复",
+        }
     return {**outcome, "status": AUTO, "hint": None, "next_attempt_at": earliest}
 
 
-def _handling(session, kind, key, guide, since, at):
+def _problem_guide_view(kind, guide, handling_info):
+    view = guide_view(guide)
+    if (
+        kind == "delivery"
+        and handling_info.get("status") == VERIFYING
+        and handling_info.get("next_attempt_at") is None
+        and guide.handling == AUTO
+    ):
+        # Avoid telling the user to "wait for automatic retries" after retries are exhausted.
+        steps = [step for step in view["steps"] if step != "等待自动重试"]
+        if not any("目标测试" in step for step in steps):
+            steps.insert(0, "用目标测试确认连通性，测试通过后会立即标记恢复")
+        else:
+            steps = [
+                "用目标测试确认连通性（测试通过即自动标记恢复）" if "目标测试" in step else step
+                for step in steps
+            ]
+        steps.append("可在“通知记录”中查看并手动重发之前失败的消息，重发成功也会自动恢复")
+        view["steps"] = steps
+    return view
+
+
+def reset_target_fault(session, target_id: str, *, at: float) -> dict:
+    """Archive an active delivery fault for a notification target without faking recovery."""
+    target = session.get(NotificationTarget, target_id)
+    if target is None or target.deleted_at is not None or target.kind == "mock":
+        raise MissingProblem("通知目标不存在。")
+    archived_event_id = close_fault(
+        session, "delivery:" + target_id, reason_code="manual_reset", at=at
+    )
+    return {
+        "ok": True,
+        "target_id": target_id,
+        "reset_at": at,
+        "fault_archived": archived_event_id is not None,
+    }
+
+
+def _handling(session, kind, key, guide, since, at, *, code=None):
     if kind == "source":
         return _source_handling(session, key, guide, at)
     if kind == "delivery":
-        return _delivery_handling(session, key, guide, since)
+        return _delivery_handling(session, key, guide, since, code=code)
     return {"status": ACTION, "hint": None, "next_attempt_at": None, "failures": None}
 
 
@@ -760,6 +853,9 @@ def _problems(session, observed, at):
             if kind not in ("source", "delivery") or not object_active(session, kind, key):
                 continue
             guide = guide_for(kind, state.code)
+            handling_info = _handling(
+                session, kind, key, guide, state.updated_at, at, code=state.code
+            )
             problems.append(
                 {
                     "key": state.component,
@@ -770,8 +866,8 @@ def _problems(session, observed, at):
                     "stage": guide.stage,
                     "summary": guide.summary,
                     "since": state.updated_at,
-                    "guide": guide_view(guide),
-                    **_handling(session, kind, key, guide, state.updated_at, at),
+                    "guide": _problem_guide_view(kind, guide, handling_info),
+                    **handling_info,
                 }
             )
     return sorted(problems, key=lambda row: (STATUS_ORDER[row["status"]], -(row["since"] or 0)))
@@ -1004,7 +1100,9 @@ def problem_detail(engine, key, crashes, *, at):
         guide = guide_for(kind, code)
         end = terminal.at if terminal is not None else at
         handling = (
-            _handling(session, kind, object_key, guide, fault.at, at) if state == "ongoing" else {}
+            _handling(session, kind, object_key, guide, fault.at, at, code=code)
+            if state == "ongoing"
+            else {}
         )
         close_reason = (
             terminal.code if terminal is not None and terminal.phase == "closed" else None
@@ -1036,7 +1134,9 @@ def problem_detail(engine, key, crashes, *, at):
             "started_at": fault.at,
             "ended_at": terminal.at if terminal is not None else None,
             "failures": failures,
-            "guide": guide_view(guide),
+            "guide": _problem_guide_view(kind, guide, handling)
+            if state == "ongoing"
+            else guide_view(guide),
             "recent": _recent(session, kind, object_key, end),
             # Fault, any reminders and the recovery of this one problem.
             "alerts": _alert_rows(

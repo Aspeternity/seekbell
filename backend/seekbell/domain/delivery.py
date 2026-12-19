@@ -12,13 +12,17 @@ class SendResult(BaseModel):
     retry_after: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
+DEFAULT_RETRY_DELAYS: tuple[float, ...] = (5, 15, 30, 60, 120, 240, 300)
+
+
 @dataclass(frozen=True)
 class DeliveryPolicy:
-    max_attempts: int = 5
+    max_attempts: int = 8
     base_backoff: float = 5
     max_backoff: float = 300
     lease_seconds: float = 30
     send_timeout_seconds: float = 10
+    retry_delays: tuple[float, ...] | None = None
 
     def __post_init__(self):
         if not 1 <= self.max_attempts <= 20:
@@ -37,9 +41,22 @@ class DeliveryPolicy:
             raise ValueError("Invalid delivery backoff")
         if not 0 < self.send_timeout_seconds <= self.lease_seconds:
             raise ValueError("Send timeout must be positive and no longer than lease")
+        if self.retry_delays is not None and (
+            not self.retry_delays
+            or not all(math.isfinite(value) and value > 0 for value in self.retry_delays)
+        ):
+            raise ValueError("Invalid delivery retry schedule")
 
     def retry_delay(self, attempt: int, retry_after: float | None) -> float:
-        normal = min(self.max_backoff, self.base_backoff * 2 ** max(0, attempt - 1))
+        index = max(0, attempt - 1)
+        if self.retry_delays is not None:
+            normal = min(
+                self.max_backoff, self.retry_delays[min(index, len(self.retry_delays) - 1)]
+            )
+        elif self.base_backoff == 5 and self.max_backoff == 300:
+            normal = DEFAULT_RETRY_DELAYS[min(index, len(DEFAULT_RETRY_DELAYS) - 1)]
+        else:
+            normal = min(self.max_backoff, self.base_backoff * 2**index)
         return max(normal, retry_after or 0)
 
 

@@ -439,6 +439,15 @@ export async function resetOperationsHotlist(websiteId: string) {
     {},
   )
 }
+export interface TargetResetResult {
+  ok: boolean
+  target_id: string
+  reset_at: number
+  fault_archived: boolean
+}
+export async function resetOperationsTarget(targetId: string) {
+  return request<TargetResetResult>('manage/operations/targets/' + targetId + '/reset', 'POST', {})
+}
 export async function trialHistory(task: Task, limit: number) {
   const data = await request('manage/rules/history', 'POST', {
     website_ids: task.websiteIds,

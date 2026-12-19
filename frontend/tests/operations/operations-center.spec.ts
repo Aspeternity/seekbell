@@ -353,3 +353,141 @@ test('operations center explains problems, stays calm when healthy and keeps old
   await expect(page.locator('.settings-categories')).not.toContainText('诊断')
   expect(unexpected).toEqual([])
 })
+
+test('verifying-only headline, recovered target state, and manual target reset', async ({
+  page,
+}) => {
+  const resets: string[] = []
+  let current = {
+    ...busy,
+    problems: [
+      problem({
+        key: 'delivery:tg-1',
+        kind: 'delivery',
+        stage: 'send',
+        event_id: 'event-tg-1',
+        label: '自动通知：合成 TG',
+        code: 'http_connect',
+        summary: '无法连接到通知服务',
+        status: 'verifying',
+        hint: '已没有待重试的消息，后台将定期低频探活，也可通过目标测试或重发立即恢复',
+      }),
+    ],
+    sources: [busy.sources[1]!],
+    targets: [
+      {
+        id: 'tg-1',
+        name: '合成 TG',
+        kind: 'telegram',
+        status: 'enabled',
+        fault: true,
+        recovered_at: null,
+        reset_at: null,
+        queue: { pending: 0, retry: 0, earliest_at: null },
+        sending: 0,
+        expired_leases: 0,
+        uncertain: 0,
+        last: { result: 'transient_error', code: 'http_connect', at: now - 300 },
+      },
+      {
+        id: 'tg-2',
+        name: '合成 已恢复目标',
+        kind: 'telegram',
+        status: 'enabled',
+        fault: false,
+        recovered_at: now - 30,
+        reset_at: null,
+        queue: { pending: 0, retry: 0, earliest_at: null },
+        sending: 0,
+        expired_leases: 0,
+        uncertain: 0,
+        last: { result: 'transient_error', code: 'http_connect', at: now - 400 },
+      },
+    ],
+    hotlists: [],
+    services: busy.services.map((s) => ({ ...s, state: 'running', last_loop_at: now - 1 })),
+  }
+  const tgDetail = {
+    id: 'event-tg-1',
+    kind: 'delivery',
+    label: '自动通知：合成 TG',
+    status: 'ongoing',
+    handling: 'verifying',
+    hint: '已没有待重试的消息，后台将定期低频探活，也可通过目标测试或重发立即恢复',
+    next_attempt_at: null,
+    first_code: 'http_connect',
+    code: 'http_connect',
+    started_at: now - 600,
+    ended_at: null,
+    failures: null,
+    guide: {
+      known: true,
+      stage: 'send',
+      summary: '无法连接到通知服务',
+      causes: ['通知服务暂时不可用或正在限流', '本机到通知服务的网络有问题'],
+      steps: [
+        '用目标测试确认连通性（测试通过即自动标记恢复）',
+        '可在“通知记录”中查看并手动重发之前失败的消息，重发成功也会自动恢复',
+      ],
+      handling: 'auto_retry',
+      verify: 'target_test',
+    },
+    recent: [{ at: now - 300, tone: 'warn', label: '暂时失败', text: 'http_connect' }],
+    alerts: [],
+    verify: { kind: 'target_test', target_id: 'tg-1' },
+    crash: null,
+  }
+  await page.route('**/api/**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.pathname
+    if (path === '/api/auth/status')
+      return route.fulfill({ json: { initialized: true, authenticated: true, csrf: 'synthetic' } })
+    if (path === '/api/manage/workspace')
+      return route.fulfill({
+        json: {
+          websites: [],
+          targets: [],
+          tasks: [],
+          settings: { timezone: 'Asia/Shanghai', display_revision: 1 },
+        },
+      })
+    if (path === '/api/manage/operations/status') return route.fulfill({ json: current })
+    if (path === '/api/manage/operations/problems')
+      return route.fulfill({ json: { total: 0, page: 1, page_size: 20, items: [] } })
+    if (path === '/api/manage/operations/problems/event-tg-1')
+      return route.fulfill({ json: tgDetail })
+    if (
+      path === '/api/manage/operations/targets/tg-1/reset' &&
+      route.request().method() === 'POST'
+    ) {
+      resets.push('tg-1')
+      current = {
+        ...current,
+        problems: [],
+        targets: [{ ...current.targets[0]!, fault: false, reset_at: now - 1 }, current.targets[1]!],
+      }
+      return route.fulfill({
+        json: { ok: true, target_id: 'tg-1', reset_at: now - 1, fault_archived: true },
+      })
+    }
+    return route.fulfill({ status: 404, json: { detail: 'unexpected' } })
+  })
+
+  await page.goto('/#/operations/status')
+  await expect(page.getByRole('heading', { name: '1 个状态等待验证' })).toBeVisible()
+  await expect(page.locator('.ops-health')).toHaveClass(/is-none/)
+  const groups = page.getByRole('tablist', { name: '运行链路' }).getByRole('tab')
+  await expect(groups.nth(1)).toContainText('1 个目标异常')
+  await groups.nth(1).click()
+  await expect(page.locator('.ops-row', { hasText: '合成 已恢复目标' })).toContainText('已恢复')
+
+  await page.getByRole('button', { name: '查看详情' }).click()
+  const drawer = page.getByRole('dialog', { name: /问题详情/ })
+  await expect(drawer).not.toContainText('等待自动重试')
+  await expect(drawer.getByRole('button', { name: '手动重置状态' })).toBeVisible()
+  await drawer.getByRole('button', { name: '手动重置状态' }).click()
+  await page.getByRole('button', { name: '确认重置状态' }).click()
+  await expect.poll(() => resets).toEqual(['tg-1'])
+  await expect(page.getByRole('heading', { name: '运行正常' })).toBeVisible()
+  await expect(page.locator('.ops-row', { hasText: '合成 TG' })).toContainText('待验证')
+})
