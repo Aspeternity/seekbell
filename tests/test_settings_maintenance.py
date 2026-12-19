@@ -147,7 +147,7 @@ def test_upgrade_preserves_preferences_and_uses_expected_head(tmp_path):
             )
         )
     migrate(engine)
-    assert schema_revision(engine) == "0025_runtime_state_cycles"
+    assert schema_revision(engine) == "0026_attention_and_drop_manual"
     with engine.connect() as connection:
         assert connection.execute(
             text(

@@ -122,7 +122,6 @@ export interface WebsiteRemovePreview {
     outbox: number
     pending_outbox: number
     delivered_posts: number
-    manual_deliveries: number
     source_runs: number
     probes: number
     system_events: number

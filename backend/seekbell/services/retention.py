@@ -11,7 +11,6 @@ from seekbell.db.models import (
     Administrator,
     AlertDelivery,
     DeliveryAttempt,
-    ManualDelivery,
     Outbox,
     OutboxContribution,
     Post,
@@ -221,7 +220,6 @@ class HistoryRetention:
                     "evaluations",
                     "hits",
                     "tests",
-                    "manual",
                     "source_runs",
                     "system_events",
                     "alerts",
@@ -336,7 +334,6 @@ class HistoryRetention:
 
             for model, field, label in (
                 (TargetTestAttempt, TargetTestAttempt.finished_at, "tests"),
-                (ManualDelivery, ManualDelivery.finished_at, "manual"),
                 (SourceRun, SourceRun.at, "source_runs"),
             ):
                 keys = list(

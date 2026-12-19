@@ -32,22 +32,19 @@ test('cold notification menus commit complete panes and preloads merge without e
   page,
 }, info) => {
   await login(page)
-  const held = { deliveries: gate(), manual: gate(), tests: gate() }
-  const requests: Record<string, number> = { deliveries: 0, manual: 0, tests: 0, options: 0 }
-  await page.route(
-    /\/api\/manage\/history\/(deliveries|manual|tests|options)(?:\?|$)/,
-    async (route) => {
-      const tab = new URL(route.request().url()).pathname.split('/').at(-1)!
-      requests[tab]++
-      const response = await route.fetch()
-      if (tab in held) await held[tab as keyof typeof held].promise
-      await route.fulfill({ response })
-    },
-  )
+  const held = { deliveries: gate(), tests: gate() }
+  const requests: Record<string, number> = { deliveries: 0, tests: 0, options: 0 }
+  await page.route(/\/api\/manage\/history\/(deliveries|tests|options)(?:\?|$)/, async (route) => {
+    const tab = new URL(route.request().url()).pathname.split('/').at(-1)!
+    requests[tab]++
+    const response = await route.fetch()
+    if (tab in held) await held[tab as keyof typeof held].promise
+    await route.fulfill({ response })
+  })
   await nav(page, '/operations/tests')
   const tabs = page.getByRole('navigation', { name: '通知记录分类' })
   await expect(tabs).toBeVisible()
-  await expect.poll(() => requests).toEqual({ deliveries: 1, manual: 1, tests: 1, options: 1 })
+  await expect.poll(() => requests).toEqual({ deliveries: 1, tests: 1, options: 1 })
   held.tests.release()
   await expect(page.locator('.delivery-row')).toHaveCount(2)
   await page.evaluate(() => {
@@ -78,31 +75,19 @@ test('cold notification menus commit complete panes and preloads merge without e
     'aria-current',
     'page',
   )
-  await tabs.getByRole('button', { name: /^手动重发/ }).click()
-  await expect(tabs.getByRole('button', { name: /^投递记录/ })).toHaveAttribute(
-    'aria-current',
-    'page',
-  )
-  await expect(page.locator('.delivery-row')).toHaveCount(20)
-  held.manual.release()
-  await expect(tabs.getByRole('button', { name: /^手动重发/ })).toHaveAttribute(
-    'aria-current',
-    'page',
-  )
-  await expect(page.getByRole('heading', { name: '这里还没有记录' })).toBeVisible()
   const frames = await page.evaluate(() => {
     ;(window as any).__coldSampling = false
     return (window as any).__coldFrames as { placeholder: number; active: string; rows: number }[]
   })
   expect(frames.length).toBeGreaterThan(3)
   expect(frames.every((frame) => frame.placeholder === 0)).toBe(true)
-  expect(frames.every((frame) => !frame.active?.includes('手动重发') || frame.rows === 0)).toBe(
+  expect(frames.every((frame) => !frame.active?.includes('投递记录') || frame.rows === 20)).toBe(
     true,
   )
   expect(frames.every((frame) => !frame.active?.includes('测试记录') || frame.rows === 2)).toBe(
     true,
   )
-  expect(requests).toEqual({ deliveries: 1, manual: 1, tests: 1, options: 1 })
+  expect(requests).toEqual({ deliveries: 1, tests: 1, options: 1 })
   await page.screenshot({ path: info.outputPath('cold-notification-complete.png') })
 })
 
@@ -110,18 +95,12 @@ test('cold menu failures retain the original pane, retry once, and rapid navigat
   page,
 }) => {
   await login(page)
-  const manual = gate(),
-    tests = gate()
+  const tests = gate()
   let first = true,
     began = false
-  await page.route(/\/api\/manage\/history\/manual(?:\?|$)/, async (route) => {
+  await page.route(/\/api\/manage\/history\/tests(?:\?|$)/, async (route) => {
     began = true
     if (first) return route.fulfill({ status: 503, json: { detail: '合成读取失败' } })
-    const response = await route.fetch()
-    await manual.promise
-    await route.fulfill({ response })
-  })
-  await page.route(/\/api\/manage\/history\/tests(?:\?|$)/, async (route) => {
     const response = await route.fetch()
     await tests.promise
     await route.fulfill({ response })
@@ -130,7 +109,7 @@ test('cold menu failures retain the original pane, retry once, and rapid navigat
   const tabs = page.getByRole('navigation', { name: '通知记录分类' })
   await expect(page.locator('.delivery-row')).toHaveCount(20)
   await expect.poll(() => began).toBe(true)
-  await tabs.getByRole('button', { name: /^手动重发/ }).click()
+  await tabs.getByRole('button', { name: /^测试记录/ }).click()
   await expect(page.locator('.notification-switch-feedback').getByRole('alert')).toContainText(
     '合成读取失败',
   )
@@ -143,13 +122,14 @@ test('cold menu failures retain the original pane, retry once, and rapid navigat
     .locator('.notification-switch-feedback')
     .getByRole('button', { name: '重新加载' })
     .click()
-  await tabs.getByRole('button', { name: /^测试记录/ }).click()
-  manual.release()
+  await tabs.getByRole('button', { name: /^投递记录/ }).click()
+  tests.release()
   await expect(tabs.getByRole('button', { name: /^投递记录/ })).toHaveAttribute(
     'aria-current',
     'page',
   )
-  tests.release()
+  await expect(page.locator('.delivery-row')).toHaveCount(20)
+  await tabs.getByRole('button', { name: /^测试记录/ }).click()
   await expect(tabs.getByRole('button', { name: /^测试记录/ })).toHaveAttribute(
     'aria-current',
     'page',

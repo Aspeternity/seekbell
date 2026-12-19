@@ -7,7 +7,12 @@ import Records from './Records.vue'
 import { signedIn, state } from '../store'
 import { readCacheRevision, readSessionRevision } from '../readCache'
 import { prepareRecords, recordsPrepared } from '../recordQueries'
-const props = defineProps<{ tab: string; recordId?: string; initialTarget?: string }>()
+const props = defineProps<{
+  tab: string
+  recordId?: string
+  initialTarget?: string
+  initialStatus?: string
+}>()
 const emit = defineEmits<{ navigate: [path: string] }>()
 const shown = shallowRef({ tab: props.tab, recordId: props.recordId, prepared: false })
 const hasView = ref(false),
@@ -15,7 +20,6 @@ const hasView = ref(false),
   error = ref('')
 const names: Record<string, string> = {
   deliveries: '投递记录',
-  manual: '手动重发',
   tests: '测试记录',
 }
 const message = computed(() => '正在读取' + (names[props.tab] || '通知记录') + '…')
@@ -89,11 +93,20 @@ onBeforeUnmount(() => {
     </div>
     <template v-if="hasView">
       <Records
-        :key="shown.tab + ':' + (shown.recordId || '') + ':' + (initialTarget || '')"
+        :key="
+          shown.tab +
+          ':' +
+          (shown.recordId || '') +
+          ':' +
+          (initialTarget || '') +
+          ':' +
+          (initialStatus || '')
+        "
         :tab="shown.tab"
         :record-id="shown.recordId"
         :initial-target="initialTarget"
-        :prepared="shown.prepared"
+        :initial-status="initialStatus"
+        :prepared="shown.prepared && !initialStatus && !initialTarget"
         @navigate="(path) => emit('navigate', path)"
       />
     </template>

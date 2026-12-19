@@ -276,7 +276,6 @@ def main() -> None:
         )
         assert demo["mode"] == "offline_synthetic"
         assert demo["final_status"] == "sent" and demo["duplicate_poll_queued"] == 0
-        assert demo["manual_send_calls"] == 1 and demo["manual_dedup_preserved"]
         assert demo["target_test_send_calls"] == 1
         lifecycle = json.loads(
             docker(

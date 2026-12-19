@@ -448,6 +448,25 @@ export interface TargetResetResult {
 export async function resetOperationsTarget(targetId: string) {
   return request<TargetResetResult>('manage/operations/targets/' + targetId + '/reset', 'POST', {})
 }
+export async function acknowledgeDelivery(eventId: string) {
+  const res = await request<{
+    ok: boolean
+    id: string
+    acknowledged: boolean
+    acknowledged_at: number | null
+  }>('manage/history/deliveries/' + encodeURIComponent(eventId) + '/acknowledge', 'POST', {})
+  if (res.acknowledged) invalidateReadCache()
+  return res
+}
+export async function acknowledgeAllFailedDeliveries() {
+  const res = await request<{ ok: boolean; acknowledged: number; acknowledged_at: number }>(
+    'manage/history/deliveries/acknowledge-all',
+    'POST',
+    {},
+  )
+  if (res.acknowledged > 0) invalidateReadCache()
+  return res
+}
 export async function trialHistory(task: Task, limit: number) {
   const data = await request('manage/rules/history', 'POST', {
     website_ids: task.websiteIds,

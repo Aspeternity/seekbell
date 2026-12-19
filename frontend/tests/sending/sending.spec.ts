@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 const credentials = { username: 'sending_admin', password: 'Synthetic-Sending-2026' }
-test('explicit tests and resends confirm intent, recover lost responses and preserve automatic records', async ({
+test('target tests confirm intent, recover lost responses, remove manual resend and auto-acknowledge failed deliveries', async ({
   page,
 }, info) => {
   const errors: string[] = []
@@ -54,7 +54,7 @@ test('explicit tests and resends confirm intent, recover lost responses and pres
     '**/api/manage/targets/' + targetId + '/test',
     async (route) => {
       bodies.push(route.request().postDataJSON())
-      const response = await route.fetch()
+      await route.fetch()
       await route.fulfill({
         status: 503,
         contentType: 'application/json',
@@ -85,6 +85,8 @@ test('explicit tests and resends confirm intent, recover lost responses and pres
   await expect(page.getByRole('heading', { name: '目标测试详情' })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: '目标测试详情' })).toBeVisible()
+
+  // Revision conflict still blocks stale target test previews.
   const current = workspace.targets[0]
   const update = async (name: string) =>
     page.request.put('/api/manage/targets/' + current.id, {
@@ -92,50 +94,82 @@ test('explicit tests and resends confirm intent, recover lost responses and pres
       data: { name, kind: current.kind, enabled: true, config: {} },
     })
   expect((await update('合成成功当前目标')).ok()).toBe(true)
+  await page.goto('/#/notifications/targets')
+  await page.reload()
+  const primaryCard = page.locator('.notification-card').filter({ hasText: '合成成功当前目标' })
+  await primaryCard.getByRole('button', { name: '测试', exact: true }).click()
+  await expect(page.getByRole('dialog')).toContainText('合成成功当前目标')
+  expect((await update('合成成功最新配置')).ok()).toBe(true)
+  await page.getByRole('button', { name: '确认发送测试消息', exact: true }).click()
+  await expect(page.getByRole('alert')).toContainText('目标配置已改变')
+  await page.getByRole('button', { name: '取消', exact: true }).click()
+
+  // Manual resend endpoints and UI are completely removed.
+  expect((await page.request.get('/api/manage/history/manual')).status()).toBe(404)
   const deliveries = await (
     await page.request.get('/api/manage/history/deliveries?status=sent')
   ).json()
-  const source = deliveries.items[0]
-  const original = await (
-    await page.request.get('/api/manage/history/deliveries/' + source.id)
-  ).json()
-  const beforeManual = (await (await page.request.get('/api/manage/history/manual')).json()).total
-  await page.goto('/#/operations/deliveries/' + source.id)
-  await page.getByRole('button', { name: '手动重发', exact: true }).click()
-  await expect(page.getByRole('dialog')).toContainText('原投递曾有结果未知')
-  await expect(page.getByRole('dialog')).toContainText('合成成功当前目标')
-  await page.getByRole('button', { name: '取消', exact: true }).click()
-  expect((await (await page.request.get('/api/manage/history/manual')).json()).total).toBe(
-    beforeManual,
-  )
-  await page.getByRole('button', { name: '手动重发', exact: true }).click()
-  await expect(page.getByRole('button', { name: '确认手动重发', exact: true })).toBeVisible()
-  expect((await update('合成成功最新配置')).ok()).toBe(true)
-  await page.getByRole('button', { name: '确认手动重发', exact: true }).click()
-  await expect(page.getByRole('alert')).toContainText('目标配置已改变')
-  await page.getByRole('button', { name: '取消', exact: true }).click()
-  await page.getByRole('button', { name: '手动重发', exact: true }).click()
-  await expect(page.getByRole('dialog')).toContainText('合成成功最新配置')
-  await page.getByRole('button', { name: '确认手动重发', exact: true }).click()
-  await expect(page.getByRole('status').filter({ hasText: '渠道已接受' })).toBeVisible()
-  await page.getByRole('button', { name: '查看记录', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '手动重发详情' })).toBeVisible()
-  await expect(page.locator('.reading-panel')).toContainText('合成成功最新配置')
-  await expect(page.locator('.reading-panel')).toContainText('不改变自动去重')
-  await page.reload()
-  await expect(page.getByRole('heading', { name: '手动重发详情' })).toBeVisible()
-  await page.screenshot({ path: info.outputPath('manual-result.png'), fullPage: true })
-  expect((await (await page.request.get('/api/manage/history/manual')).json()).total).toBe(
-    beforeManual + 1,
-  )
-  const after = await (await page.request.get('/api/manage/history/deliveries/' + source.id)).json()
-  expect(after).toEqual(original)
+  const sentItem = deliveries.items[0]
+  expect(
+    (await page.request.get('/api/manage/deliveries/' + sentItem.id + '/resend-preview')).status(),
+  ).toBe(404)
+  await page.goto('/#/operations/deliveries/' + sentItem.id)
+  await expect(page.getByRole('heading', { name: '投递详情', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: '手动重发' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: '打开原帖 ↗' }).first()).toBeVisible()
+
+  // Exercise the full real attention-inbox -> auto-acknowledge flow once on desktop.
+  if (info.project.name === 'desktop') {
+    await page.goto('/#/')
+    await expect(page.getByTestId('overview-attention')).toContainText('1次')
+    await expect(page.getByTestId('overview-attention')).toContainText('需关注')
+    await page.getByRole('button', { name: '查看待关注的投递', exact: true }).click()
+    await expect(page).toHaveURL(/#\/operations\/deliveries\?status=attention$/)
+    await expect(page.locator('.attention-banner')).toContainText('近 7 天有 1 条失败投递待关注')
+    await expect(page.locator('.delivery-row')).toHaveCount(1)
+    await expect(page.locator('.delivery-row').first()).toContainText('失败')
+    await expect(
+      page.locator('.delivery-row').first().getByRole('link', { name: '原帖 ↗' }),
+    ).toBeVisible()
+    await expect(
+      page.locator('.delivery-row').first().getByRole('button', { name: '已知晓', exact: true }),
+    ).toBeVisible()
+    await page.screenshot({ path: info.outputPath('attention-inbox.png'), fullPage: true })
+
+    // Opening the failed delivery detail auto-acknowledges it while preserving status='failed'.
+    const ackRequest = page.waitForResponse(
+      (res) => res.url().includes('/acknowledge') && res.request().method() === 'POST',
+    )
+    await page.locator('.delivery-row').first().locator('.task-title').click()
+    await ackRequest
+    await expect(page.getByRole('heading', { name: '投递详情', exact: true })).toBeVisible()
+    await expect(page.locator('.reading-panel').first()).toContainText('已知晓时间')
+    await expect(page.locator('.reading-panel').first()).toContainText('失败')
+
+    // Overview now clears to 0次 + 正常.
+    await page.goto('/#/')
+    await expect(page.getByTestId('overview-attention')).toContainText('0次')
+    await expect(page.getByTestId('overview-attention')).toContainText('正常')
+    await expect(page.getByRole('button', { name: '查看运行中心的通知记录' })).toBeVisible()
+    await page.screenshot({ path: info.outputPath('overview-cleared.png'), fullPage: true })
+
+    // Failed history remains intact, while attention inbox is now empty.
+    const attentionAfter = await (
+      await page.request.get('/api/manage/history/deliveries?status=attention')
+    ).json()
+    expect(attentionAfter.total).toBe(0)
+    expect(attentionAfter.unacknowledged_failed).toBe(0)
+    const failedAfter = await (
+      await page.request.get('/api/manage/history/deliveries?status=failed')
+    ).json()
+    expect(failedAfter.total).toBe(1)
+    expect(failedAfter.items[0].acknowledged_at).not.toBeNull()
+  }
+
   expect((await (await page.request.get('/api/manage/history/deliveries')).json()).total).toBe(24)
   expect(
     (await (await page.request.get('/api/manage/overview?range=7d')).json()).window.delivered,
   ).toBe(2)
-  await page.getByRole('button', { name: '查看原投递', exact: true }).click()
-  await expect(page.getByRole('heading', { name: '投递详情', exact: true })).toBeVisible()
   for (const width of [320, 390, 768, 1440]) {
     await page.setViewportSize({ width, height: 900 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)

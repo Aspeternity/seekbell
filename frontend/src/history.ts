@@ -13,6 +13,7 @@ export interface Page<T> {
   total: number
   page: number
   page_size: number
+  unacknowledged_failed?: number
 }
 export type PostStatus = 'match' | 'no_match' | 'insufficient_data' | 'not_evaluated' | 'unrecorded'
 export interface PostRecord {
@@ -55,6 +56,7 @@ export interface DeliveryRecord {
   post_id: string | null
   website_id: string
   title: string
+  original_url?: string | null
   target_id: string
   target_name: string
   kind: string
@@ -63,6 +65,9 @@ export interface DeliveryRecord {
   uncertain: boolean
   attempt_count: number
   created_at: number
+  completed_at?: number | null
+  acknowledged_at?: number | null
+  needs_attention?: boolean
   available_at: number
   last_result: string | null
   error_code: string | null
@@ -101,15 +106,6 @@ export interface TestRecord {
   error_code: string | null
   started_at: number
   finished_at: number | null
-}
-export interface ManualRecord extends TestRecord {
-  source_event_id: string
-  source_exists: boolean
-  title: string
-  target_revision: number
-  post_id: string | null
-  post: DeliveryDetail['post']
-  tasks: Page<{ name: string; version: number }>
 }
 export interface Options {
   tasks: { id: string; name: string; deleted: boolean }[]

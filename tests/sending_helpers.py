@@ -5,7 +5,7 @@ import asyncio
 from fastapi import Request
 from seekbell.api.sending import services
 from seekbell.domain.delivery import SendResult
-from seekbell.services.manual_sending import ConfiguredTargetTesting, ManualSending
+from seekbell.services.target_testing import ConfiguredTargetTesting
 
 
 def install_synthetic_sending(app):
@@ -24,6 +24,6 @@ def install_synthetic_sending(app):
     async def synthetic_services(request: Request):
         engine = request.app.state.engine
         notifiers = {kind: SyntheticNotifier() for kind in ("telegram", "bark", "smtp", "webhook")}
-        return ConfiguredTargetTesting(engine, notifiers), ManualSending(engine, notifiers)
+        return ConfiguredTargetTesting(engine, notifiers)
 
     app.dependency_overrides[services] = synthetic_services

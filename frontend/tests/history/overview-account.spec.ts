@@ -24,7 +24,9 @@ test('real overview and administrator forms preserve records and rotate sessions
   await expect(page.getByRole('button', { name: '新建任务', exact: true })).toHaveCount(0)
   await expect(page.getByTestId('overview-matches')).toContainText('24条')
   await expect(page.getByTestId('overview-delivered')).toContainText('2次')
-  await expect(page.getByTestId('overview-attention')).toContainText('3次')
+  await expect(page.getByTestId('overview-attention')).toContainText('1次')
+  await expect(page.getByTestId('overview-attention')).toContainText('需关注')
+  await expect(page.getByRole('button', { name: '查看待关注的投递', exact: true })).toBeVisible()
   await expect(
     page.getByText('后台采集与通知发送尚未启动。已启用的配置不会自动执行。'),
   ).toBeVisible()

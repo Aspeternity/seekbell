@@ -8,7 +8,6 @@ from sqlalchemy import exists, func, or_, select, tuple_
 from seekbell.db.models import (
     AlertDelivery,
     DeliveryAttempt,
-    ManualDelivery,
     Outbox,
     Post,
     RuleHit,
@@ -108,7 +107,6 @@ def retention_preview(engine, days, max_posts=None, *, at=None):
                 select(func.count()).select_from(eligible_deliveries.subquery())
             ),
             "tests": count(TargetTestAttempt, TargetTestAttempt.finished_at < cutoff),
-            "manual": count(ManualDelivery, ManualDelivery.finished_at < cutoff),
             "source_runs": count(SourceRun, SourceRun.at < cutoff),
             "system_events": count(SystemEvent, SystemEvent.at < cutoff, ~retained_alert),
         }

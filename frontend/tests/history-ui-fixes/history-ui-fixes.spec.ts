@@ -132,7 +132,7 @@ test('approved date ranges cover all four lists, compose with filters and cancel
   page,
 }, info) => {
   await login(page)
-  for (const tab of ['posts', 'deliveries', 'manual', 'tests']) {
+  for (const tab of ['posts', 'deliveries', 'tests']) {
     const path = tab === 'posts' ? '/operations/content' : '/operations/' + tab
     const label = tab === 'posts' ? '发现日期' : '记录日期'
     await navigate(page, path)
@@ -259,7 +259,7 @@ test('notification counts are immediate, shared across tabs and retained during 
   await login(page)
   const initial = gate()
   let started = 0
-  let totals = { deliveries: 24, manual: 0, tests: 2 }
+  let totals = { deliveries: 24, tests: 2 }
   let waiting: ReturnType<typeof gate> | undefined = initial
   let fail = false
   await page.route('**/api/manage/history/counts', async (route) => {
@@ -271,7 +271,7 @@ test('notification counts are immediate, shared across tabs and retained during 
     await route.fulfill({ json: snapshot })
   })
   await pauseClock(page)
-  await navigate(page, '/operations/manual')
+  await navigate(page, '/operations/tests')
   await expect.poll(() => started).toBe(1)
   const nav = page.getByRole('navigation', { name: '通知记录分类' })
   const deliveries = nav.getByRole('button', { name: /^投递记录/ }).locator('span')
@@ -291,8 +291,8 @@ test('notification counts are immediate, shared across tabs and retained during 
 
   const refresh = gate()
   waiting = refresh
-  totals = { deliveries: 26, manual: 1, tests: 3 }
-  await nav.getByRole('button', { name: /^手动重发/ }).click()
+  totals = { deliveries: 26, tests: 3 }
+  await nav.getByRole('button', { name: /^测试记录/ }).click()
   await expect.poll(() => started).toBe(2)
   await expect(deliveries).toHaveText('24')
   await expect(nav).not.toContainText('—')
@@ -301,7 +301,7 @@ test('notification counts are immediate, shared across tabs and retained during 
   await expect(deliveries).toHaveText('26')
 
   fail = true
-  await nav.getByRole('button', { name: /^测试记录/ }).click()
+  await nav.getByRole('button', { name: /^投递记录/ }).click()
   await expect(page.getByRole('alert')).toContainText('合成计数刷新失败')
   await expect(deliveries).toHaveText('26')
   fail = false
@@ -309,7 +309,7 @@ test('notification counts are immediate, shared across tabs and retained during 
   await expect(page.getByRole('alert')).toHaveCount(0)
   await navigate(page, '/notifications/targets')
   await expect(page.locator('.notification-card')).toHaveCount(1)
-  totals = { deliveries: 27, manual: 1, tests: 3 }
+  totals = { deliveries: 27, tests: 3 }
   const toggle = page.locator('.notification-card').getByRole('switch')
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-checked', 'false')
@@ -320,7 +320,7 @@ test('notification counts are immediate, shared across tabs and retained during 
   const late = gate()
   waiting = late
   const previous = started
-  await nav.getByRole('button', { name: /^手动重发/ }).click()
+  await nav.getByRole('button', { name: /^测试记录/ }).click()
   await expect.poll(() => started).toBeGreaterThan(previous)
   if (page.viewportSize()!.width <= 760)
     await page.getByRole('button', { name: '打开导航', exact: true }).click()
@@ -328,16 +328,168 @@ test('notification counts are immediate, shared across tabs and retained during 
   await expect(page.getByRole('button', { name: '登录工作空间' })).toBeVisible()
   const fresh = gate()
   waiting = fresh
-  totals = { deliveries: 31, manual: 2, tests: 4 }
+  totals = { deliveries: 31, tests: 4 }
   await page.getByLabel('管理员用户名').fill(credentials.username)
   await page.getByLabel('密码', { exact: true }).fill(credentials.password)
   await page.getByRole('button', { name: '登录工作空间', exact: true }).click()
   await expect(page.getByTestId('overview-matches')).toBeVisible()
-  await navigate(page, '/operations/manual')
+  await navigate(page, '/operations/tests')
   await expect(deliveries).toHaveText('')
   late.release()
   await expect(deliveries).toHaveText('')
   waiting = undefined
   fresh.release()
   await expect(deliveries).toHaveText('31')
+})
+
+test('attention banner supports per-row acknowledge, original link auto-ack, and bulk acknowledge-all', async ({
+  page,
+}) => {
+  await login(page)
+  const items = [
+    {
+      id: 'failed-1',
+      post_id: 'nodeseek:8001',
+      original_url: 'http://127.0.0.1:8021/#post-8001',
+      website_id: 'nodeseek',
+      title: '合成失败投递一',
+      target_id: 't1',
+      target_name: '合成目标',
+      kind: 'telegram',
+      target_revision: 1,
+      status: 'failed',
+      uncertain: false,
+      cancel_requested: false,
+      attempt_count: 3,
+      last_result: 'permanent_error',
+      error_code: 'http_403',
+      created_at: 1792368120,
+      completed_at: 1792368121,
+      available_at: 1792368121,
+      receipt_at: null,
+      acknowledged_at: null as number | null,
+      needs_attention: true,
+    },
+    {
+      id: 'failed-2',
+      post_id: 'nodeseek:8002',
+      original_url: 'http://127.0.0.1:8021/#post-8002',
+      website_id: 'nodeseek',
+      title: '合成失败投递二',
+      target_id: 't1',
+      target_name: '合成目标',
+      kind: 'telegram',
+      target_revision: 1,
+      status: 'failed',
+      uncertain: false,
+      cancel_requested: false,
+      attempt_count: 3,
+      last_result: 'transient_error',
+      error_code: 'http_connect',
+      created_at: 1792368180,
+      completed_at: 1792368181,
+      available_at: 1792368181,
+      receipt_at: null,
+      acknowledged_at: null as number | null,
+      needs_attention: true,
+    },
+    {
+      id: 'failed-3',
+      post_id: 'nodeseek:8003',
+      original_url: 'http://127.0.0.1:8021/#post-8003',
+      website_id: 'nodeseek',
+      title: '合成失败投递三',
+      target_id: 't1',
+      target_name: '合成目标',
+      kind: 'telegram',
+      target_revision: 1,
+      status: 'failed',
+      uncertain: false,
+      cancel_requested: false,
+      attempt_count: 3,
+      last_result: 'transient_error',
+      error_code: 'http_connect',
+      created_at: 1792368240,
+      completed_at: 1792368241,
+      available_at: 1792368241,
+      receipt_at: null,
+      acknowledged_at: null as number | null,
+      needs_attention: true,
+    },
+  ]
+  const acked: string[] = []
+  await page.route('**/api/manage/history/deliveries**', async (route) => {
+    const url = new URL(route.request().url())
+    if (route.request().method() === 'POST' && url.pathname.endsWith('/acknowledge-all')) {
+      let count = 0
+      for (const item of items) {
+        if (item.needs_attention) {
+          item.needs_attention = false
+          item.acknowledged_at = 1792454400
+          count++
+        }
+      }
+      return route.fulfill({ json: { ok: true, acknowledged: count, acknowledged_at: 1792454400 } })
+    }
+    const ackMatch = url.pathname.match(/\/deliveries\/([^/]+)\/acknowledge$/)
+    if (route.request().method() === 'POST' && ackMatch) {
+      const target = items.find((i) => i.id === ackMatch[1])
+      if (target && target.needs_attention) {
+        target.needs_attention = false
+        target.acknowledged_at = 1792454400
+        acked.push(target.id)
+        return route.fulfill({
+          json: { ok: true, id: target.id, acknowledged: true, acknowledged_at: 1792454400 },
+        })
+      }
+      return route.fulfill({
+        json: { ok: true, id: ackMatch[1], acknowledged: false, acknowledged_at: 1792454400 },
+      })
+    }
+    if (url.pathname.endsWith('/deliveries')) {
+      const status = url.searchParams.get('status') || 'all'
+      const filtered = status === 'attention' ? items.filter((i) => i.needs_attention) : items
+      const unacked = items.filter((i) => i.needs_attention).length
+      return route.fulfill({
+        json: {
+          total: filtered.length,
+          page: 1,
+          page_size: 20,
+          unacknowledged_failed: unacked,
+          items: filtered,
+        },
+      })
+    }
+    return route.continue()
+  })
+
+  await navigate(page, '/operations/deliveries?status=attention')
+  await expect(page.locator('.attention-banner')).toContainText('近 7 天有 3 条失败投递待关注')
+  await expect(page.locator('.delivery-row')).toHaveCount(3)
+
+  // Single-row explicit acknowledge clears failed-1.
+  await page
+    .locator('.delivery-row', { hasText: '合成失败投递一' })
+    .getByRole('button', { name: '已知晓', exact: true })
+    .click()
+  await expect.poll(() => acked).toEqual(['failed-1'])
+  await expect(page.locator('.attention-banner')).toContainText('近 7 天有 2 条失败投递待关注')
+  await expect(page.locator('.delivery-row')).toHaveCount(2)
+
+  // Clicking the inline original-post link auto-acknowledges failed-2.
+  const popupPromise = page.waitForEvent('popup')
+  await page
+    .locator('.delivery-row', { hasText: '合成失败投递二' })
+    .getByRole('link', { name: '原帖 ↗', exact: true })
+    .click()
+  const popup = await popupPromise
+  await popup.close()
+  await expect.poll(() => acked).toEqual(['failed-1', 'failed-2'])
+  await expect(page.locator('.attention-banner')).toContainText('近 7 天有 1 条失败投递待关注')
+  await expect(page.locator('.delivery-row')).toHaveCount(1)
+
+  // Bulk acknowledge-all clears remaining failed-3.
+  await page.getByRole('button', { name: '全部标为已知晓', exact: true }).click()
+  await expect(page.locator('.attention-banner')).toHaveCount(0)
+  await expect(page.locator('.delivery-row')).toHaveCount(0)
 })

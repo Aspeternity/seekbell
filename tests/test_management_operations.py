@@ -9,7 +9,6 @@ from seekbell.config import Settings
 from seekbell.db.models import (
     DeliveredPost,
     DeliveryAttempt,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     Post,
@@ -30,7 +29,7 @@ from seekbell.domain.rules import Rule
 from seekbell.main import create_app
 from seekbell.services.configuration import Configuration, TargetInUse
 from seekbell.services.delivery import DeliveryWorker
-from seekbell.services.manual_sending import ConfiguredTargetTesting
+from seekbell.services.target_testing import ConfiguredTargetTesting
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.orm import Session
 
@@ -61,7 +60,6 @@ def tables(engine):
         TaskEvaluation,
         TaskVersion,
         TargetTestAttempt,
-        ManualDelivery,
         SourceState,
         SourceRun,
     ]

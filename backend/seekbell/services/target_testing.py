@@ -21,6 +21,36 @@ class OperationConflict(ValueError):
     pass
 
 
+class MissingSend(LookupError):
+    pass
+
+
+def validate_target(target, revision=None):
+    if (
+        target is None
+        or target.deleted_at is not None
+        or target.kind == "mock"
+        or not target.config_ciphertext
+    ):
+        raise MissingSend("通知目标不存在或未配置。")
+    if revision is not None and target.revision != revision:
+        raise OperationConflict("目标配置已改变，请重新打开确认。")
+
+
+def preview(engine, key):
+    with Session(engine) as session:
+        target = session.get(NotificationTarget, key)
+        validate_target(target)
+        return {
+            "target_id": target.id,
+            "target_name": target.name,
+            "kind": target.kind,
+            "revision": target.revision,
+            "enabled": target.enabled,
+            "title": "SeekBell 通知测试",
+        }
+
+
 class TargetTesting:
     record_type = TargetTestAttempt
 
@@ -151,3 +181,8 @@ class TargetTesting:
                 "started_at": attempt.started_at,
                 "finished_at": attempt.finished_at,
             }
+
+
+class ConfiguredTargetTesting(TargetTesting):
+    def validate(self, target, revision):
+        validate_target(target, revision)

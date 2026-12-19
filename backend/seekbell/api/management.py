@@ -413,32 +413,24 @@ def update_website(key: str, values: WebsiteUpdate, request: Request):
     return {"ok": True}
 
 
-def _inflight_delivery_ids(request: Request) -> tuple[frozenset[str], frozenset[str]]:
-    manual_svc = getattr(request.app.state, "manual_sending", None)
-    manual_ids = (
-        manual_svc.in_flight_ids()
-        if manual_svc is not None and hasattr(manual_svc, "in_flight_ids")
-        else frozenset()
-    )
+def _inflight_alert_ids(request: Request) -> frozenset[str]:
     runtime = getattr(request.app.state, "runtime", None)
     alert_worker = getattr(runtime, "alerts", None)
-    alert_ids = (
+    return (
         alert_worker.in_flight_ids()
         if alert_worker is not None and hasattr(alert_worker, "in_flight_ids")
         else frozenset()
     )
-    return manual_ids, alert_ids
 
 
 @router.get("/websites/{key}/remove-preview")
 def website_remove_preview(key: WebsiteId, request: Request):
-    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
+    active_alert_ids = _inflight_alert_ids(request)
     try:
         return remove_preview(
             request.app.state.engine,
             key,
             at=time.time(),
-            active_manual_ids=active_manual_ids,
             active_alert_ids=active_alert_ids,
         )
     except WebsiteRemovalConflict as error:
@@ -451,7 +443,7 @@ async def remove_website(
 ):
     delete_data = bool(values.delete_data) if values is not None else False
     confirmation = values.confirmation if values is not None else None
-    active_manual_ids, active_alert_ids = _inflight_delivery_ids(request)
+    active_alert_ids = _inflight_alert_ids(request)
     try:
         result = await database_call(
             remove_website_data,
@@ -460,7 +452,6 @@ async def remove_website(
             delete_data=delete_data,
             confirmation=confirmation,
             at=time.time(),
-            active_manual_ids=active_manual_ids,
             active_alert_ids=active_alert_ids,
         )
     except WebsiteRemovalConflict as error:

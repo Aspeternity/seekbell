@@ -16,7 +16,6 @@ from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
     HotlistSnapshot,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     SeenPost,
@@ -35,7 +34,6 @@ from seekbell.services.alerts import AlertWorker, observe
 from seekbell.services.collection import SourceRunner
 from seekbell.services.hotlists import HotlistService
 from seekbell.services.ingestion import Ingestion
-from seekbell.services.manual_sending import ManualSending
 from seekbell.services.request_budget import WebsiteRequestBudget, request_state_detail
 from seekbell.services.runtime_state import (
     reset_hotlist_cycle,
@@ -267,47 +265,7 @@ def test_h02_full_removal_protects_inflight_manual_and_alert_deliveries_without_
             )
 
         async def scenario():
-            # --- Part A: In-flight ManualDelivery blocks Option B removal ---
-            manual_notifier = _BlockingNotifier()
-            manual_svc = ManualSending(
-                app.state.engine, {"webhook": manual_notifier}, timeout=10, clock=lambda: now
-            )
-            send_task = asyncio.create_task(manual_svc.run("ev-manual-1", key="man-inflight-1"))
-            await asyncio.wait_for(manual_notifier.started.wait(), timeout=3)
-
-            preview = remove_preview(
-                app.state.engine,
-                "nodeseek",
-                at=now,
-                **(
-                    {"active_manual_ids": manual_svc.in_flight_ids()}
-                    if hasattr(manual_svc, "in_flight_ids")
-                    else {}
-                ),
-            )
-            assert preview["can_delete_data"] is False
-            assert preview["active_leased_deliveries"] >= 1
-            with pytest.raises(Exception, match="正在发送"):
-                remove_website_data(
-                    app.state.engine,
-                    "nodeseek",
-                    delete_data=True,
-                    confirmation=preview["confirmation"],
-                    at=now,
-                    **(
-                        {"active_manual_ids": manual_svc.in_flight_ids()}
-                        if hasattr(manual_svc, "in_flight_ids")
-                        else {}
-                    ),
-                )
-
-            manual_notifier.release.set()
-            await send_task
-            with Session(app.state.engine) as session:
-                row = session.get(ManualDelivery, "man-inflight-1")
-                assert row is not None and row.result == "success"
-
-            # --- Part B: In-flight AlertDelivery blocks Option B removal ---
+            # --- In-flight AlertDelivery blocks Option B removal ---
             alert_notifier = _BlockingNotifier()
             alert_worker = AlertWorker(
                 app.state.engine, {"webhook": alert_notifier}, timeout=10, clock=lambda: now
@@ -358,19 +316,6 @@ def test_h02_full_removal_protects_inflight_manual_and_alert_deliveries_without_
                 )
                 session.add(orphan_evt)
                 session.flush()
-                session.add(
-                    ManualDelivery(
-                        id="man-orphan-old",
-                        source_event_id="ev-manual-1",
-                        target_id=target_id,
-                        target_snapshot={"id": target.id, "name": target.name, "kind": target.kind},
-                        payload={"website_id": "nodeseek"},
-                        started_at=now - 7200,
-                        finished_at=None,
-                        result="unknown",
-                        error_code="send_not_completed",
-                    )
-                )
                 session.add(
                     AlertDelivery(
                         id="alert-orphan-old",

@@ -688,11 +688,11 @@ def _delivery_handling(session, key, guide, since, *, code=None):
         ):
             return {
                 **outcome,
-                "hint": "已没有待重试的消息，后台将定期低频探活，也可通过目标测试或重发立即恢复",
+                "hint": "已没有待重试的消息，后台将定期低频探活，也可通过目标测试立即恢复",
             }
         return {
             **outcome,
-            "hint": "已没有待重试的消息，可通过目标测试、重发或下次自动发送成功恢复",
+            "hint": "已没有待重试的消息，可通过目标测试或下次自动发送成功恢复",
         }
     return {**outcome, "status": AUTO, "hint": None, "next_attempt_at": earliest}
 
@@ -714,7 +714,7 @@ def _problem_guide_view(kind, guide, handling_info):
                 "用目标测试确认连通性（测试通过即自动标记恢复）" if "目标测试" in step else step
                 for step in steps
             ]
-        steps.append("可在“通知记录”中查看并手动重发之前失败的消息，重发成功也会自动恢复")
+        steps.append("可在“通知记录”中查看之前失败的消息与原帖链接")
         view["steps"] = steps
     return view
 

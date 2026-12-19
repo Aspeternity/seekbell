@@ -32,7 +32,6 @@ from seekbell.config import Settings
 from seekbell.db.models import (
     AlertDelivery,
     Base,
-    ManualDelivery,
     NotificationTarget,
     Outbox,
     TargetTestAttempt,
@@ -155,7 +154,7 @@ def validate_credentials(directory):
                 ).where(NotificationTarget.config_ciphertext.is_not(None))
             ).yield_per(100):
                 vault.unseal(key, kind, ciphertext)
-            for model in (Outbox, TargetTestAttempt, ManualDelivery, AlertDelivery):
+            for model in (Outbox, TargetTestAttempt, AlertDelivery):
                 for snapshot in session.scalars(select(model.target_snapshot)).yield_per(100):
                     if not isinstance(snapshot, dict):
                         raise BackupError("历史凭据快照格式无效。")
