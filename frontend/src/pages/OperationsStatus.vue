@@ -13,6 +13,7 @@ import {
   request,
   resetOperationsHotlist,
   resetOperationsSource,
+  resetOperationsTarget,
 } from '../store'
 import { useRemote } from '../history'
 import { untilShown } from '../viewReady'
@@ -168,6 +169,28 @@ function resetHotlist(site: HotlistSite) {
     '确认重置热榜状态',
   )
 }
+function resetTarget(row: TargetRow) {
+  const key = 't:' + row.id
+  if (resetting.has(key)) return
+  confirmAction(
+    `重置「${row.name}」的故障状态？`,
+    '将归档当前活动故障记录（历史中标记为“已归档 · 手动重置状态”），不发送测试消息，也不改变已有的投递记录和去重账本。若后续发送仍失败，会重新记录新故障。',
+    async () => {
+      if (resetting.has(key)) return
+      resetting.add(key)
+      try {
+        await resetOperationsTarget(row.id)
+        refresh()
+        notify(`已重置「${row.name}」的故障状态。`)
+      } catch (error) {
+        notify((error as Error).message)
+      } finally {
+        resetting.delete(key)
+      }
+    },
+    '确认重置状态',
+  )
+}
 
 // Phones show healthy rows folded and problem rows open; a tap flips either.
 const flipped = reactive(new Set<string>())
@@ -242,6 +265,8 @@ const targetStatus: Record<TargetRow['status'], string> = {
   unconfigured: '未配置',
 }
 const targetActive = (row: TargetRow) => row.status === 'enabled'
+const targetRecovered = (row: TargetRow) => !!row.recovered_at && !row.fault
+const targetReset = (row: TargetRow) => !!row.reset_at && !row.fault
 const lastTone = (row: TargetRow): Tone =>
   !row.last
     ? 'none'
@@ -250,9 +275,13 @@ const lastTone = (row: TargetRow): Tone =>
       : row.last.result === 'permanent_error'
         ? 'fail'
         : 'warn'
-const targetIssue = (row: TargetRow) => targetActive(row) && severe(lastTone(row))
+const targetIssue = (row: TargetRow) =>
+  targetActive(row) &&
+  (row.fault || (!targetRecovered(row) && !targetReset(row) && severe(lastTone(row))))
 function targetState(row: TargetRow): { tone: Tone; text: string } {
   if (!targetActive(row)) return { tone: 'none', text: targetStatus[row.status] }
+  if (targetRecovered(row)) return { tone: 'ok', text: '已恢复' }
+  if (targetReset(row)) return { tone: 'wait', text: '待验证' }
   if (!row.last) return { tone: 'none', text: '尚无发送' }
   return { tone: lastTone(row), text: attemptLabels[row.last.result] || row.last.result }
 }
@@ -410,9 +439,24 @@ const tiles = computed<Tile[]>(() => {
 // Nothing failing is not the same as working: with no enabled site or target, say so.
 const headline = computed(() => {
   const value = data.value
-  const count = value?.problems.length ?? 0
+  const problems = value?.problems ?? []
+  const count = problems.length
   const calm = '当前没有需要处理的问题'
-  if (count) return { tone: 'fail', icon: 'alert', text: count + ' 个问题待处理', note: '' }
+  if (count) {
+    const active = problems.filter((item) => item.status !== 'verifying')
+    if (!active.length) {
+      return {
+        tone: 'none',
+        icon: 'activity',
+        text: count + ' 个状态等待验证',
+        note: '当前无阻塞重试，探活或下次发送成功后恢复',
+      }
+    }
+    if (!active.some((item) => item.status === 'action')) {
+      return { tone: 'warn', icon: 'alert', text: count + ' 个问题自动重试中', note: '' }
+    }
+    return { tone: 'fail', icon: 'alert', text: count + ' 个问题待处理', note: '' }
+  }
   if (tiles.value.some((tile) => severe(tile.tone)))
     return { tone: 'warn', icon: 'alert', text: '有需要留意的状态', note: calm }
   if (value && !value.sources.some((row) => row.enabled))
@@ -746,7 +790,13 @@ await untilShown(() => status.ready() && history.ready())
                     <span class="ops-step-label">结果不确定</span>
                     <strong :class="{ 'tone-warn': row.uncertain }">{{ row.uncertain }}</strong>
                   </li>
-                  <li class="ops-step" :class="{ blocked: lastTone(row) === 'fail' }">
+                  <li
+                    class="ops-step"
+                    :class="{
+                      blocked:
+                        !targetRecovered(row) && !targetReset(row) && lastTone(row) === 'fail',
+                    }"
+                  >
                     <span class="ops-step-label">最近结果</span>
                     <template v-if="row.last">
                       <strong :class="'tone-' + lastTone(row)"
@@ -760,6 +810,26 @@ await untilShown(() => status.ready() && history.ready())
                     <strong v-else class="tone-none">尚无记录</strong>
                   </li>
                 </ol>
+                <p
+                  v-if="targetActive(row) && (row.fault || row.recovered_at || row.reset_at)"
+                  class="ops-row-times"
+                >
+                  <span v-if="row.recovered_at" class="tone-ok" :title="stamp(row.recovered_at)"
+                    >通道已于 {{ ago(row.recovered_at) }}恢复</span
+                  >
+                  <span v-else-if="row.reset_at" class="tone-wait" :title="stamp(row.reset_at)"
+                    >故障已于 {{ ago(row.reset_at) }}重置，待下次发送验证</span
+                  >
+                  <button
+                    v-if="row.fault"
+                    type="button"
+                    class="text-link ops-reset-action"
+                    :disabled="resetting.has('t:' + row.id)"
+                    @click="resetTarget(row)"
+                  >
+                    {{ resetting.has('t:' + row.id) ? '重置中…' : '重置故障状态' }}
+                  </button>
+                </p>
               </div>
             </article>
           </template>
@@ -950,6 +1020,7 @@ await untilShown(() => status.ready() && history.ready())
     :event-id="selected.eventId"
     :problem="selected.problem"
     @close="selected = undefined"
+    @changed="refresh"
     @navigate="(path) => emit('navigate', path)"
   />
 </template>

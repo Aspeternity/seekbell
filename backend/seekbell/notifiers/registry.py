@@ -13,15 +13,29 @@ class ConfiguredNotifier:
     def __init__(self, kind, vault, transport):
         self.kind, self.vault, self.transport = kind, vault, transport
 
-    async def send(self, target_snapshot: dict, payload: dict) -> SendResult:
+    def _unseal(self, target_snapshot: dict) -> dict | None:
         try:
             config = self.vault.unseal(
                 target_snapshot["id"], self.kind, target_snapshot["config_ciphertext"]
             )
-            config = validate_config(self.kind, config)
+            return validate_config(self.kind, config)
         except (CredentialError, ValueError, KeyError):
+            return None
+
+    async def send(self, target_snapshot: dict, payload: dict) -> SendResult:
+        config = self._unseal(target_snapshot)
+        if config is None:
             return SendResult(status="permanent_error", code="target_credentials_invalid")
         return await self.transport.send(config, payload)
+
+    async def probe(self, target_snapshot: dict) -> SendResult | None:
+        probe_fn = getattr(self.transport, "probe", None)
+        if probe_fn is None:
+            return None
+        config = self._unseal(target_snapshot)
+        if config is None:
+            return SendResult(status="permanent_error", code="target_credentials_invalid")
+        return await probe_fn(config)
 
 
 class NotifierRegistry:

@@ -749,6 +749,25 @@ async def reset_operations_source(key: WebsiteId, request: Request):
     }
 
 
+@router.post("/operations/targets/{key}/reset")
+async def reset_operations_target(key: str, request: Request):
+    now = time.time()
+
+    def _apply():
+        with write_session(request.app.state.engine) as session:
+            return operations.reset_target_fault(session, key, at=now)
+
+    try:
+        result = await database_call(_apply)
+    except operations.MissingProblem as error:
+        raise HTTPException(404, str(error)) from None
+    runtime = getattr(request.app.state, "runtime", None)
+    worker = getattr(runtime, "worker", None)
+    if worker is not None and hasattr(worker, "clear_probe_state"):
+        worker.clear_probe_state(key)
+    return result
+
+
 @router.post("/operations/hotlists/{key}/reset")
 async def reset_operations_hotlist(key: WebsiteId, request: Request):
     if key not in HOTLIST_SOURCES:

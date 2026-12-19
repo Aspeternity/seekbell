@@ -12,6 +12,7 @@ from seekbell.db.models import NotificationTarget, TargetTestAttempt
 from seekbell.db.transactions import database_call, write_session
 from seekbell.domain.delivery import SendResult
 from seekbell.notifiers.base import Notifier
+from seekbell.services.alerts import recover_delivery_target
 from seekbell.services.configuration import identifier, target_snapshot
 from seekbell.services.display import notification_context
 
@@ -94,8 +95,22 @@ class TargetTesting:
             attempt = session.get(self.record_type, key)
             if attempt is None:
                 return
+            at = self.clock()
             attempt.result, attempt.error_code = result.status, result.code
-            attempt.finished_at = self.clock()
+            attempt.finished_at = at
+            if result.status == "success":
+                snapshot = (
+                    attempt.target_snapshot if isinstance(attempt.target_snapshot, dict) else {}
+                )
+                recover_delivery_target(
+                    session,
+                    attempt.target_id,
+                    snapshot_revision=snapshot.get("revision"),
+                    started_at=attempt.started_at,
+                    at=at,
+                    code=result.code,
+                    allow_paused=self.record_type is TargetTestAttempt,
+                )
 
     async def run(self, target_id: str, *, key=None, revision=None) -> str:
         key, snapshot, payload = await database_call(self._start, target_id, key, revision)

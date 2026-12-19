@@ -113,6 +113,39 @@ def observe(session, component, fault, *, label, code=None, at):
     return event.id
 
 
+def recover_delivery_target(
+    session: Session,
+    target_id: str,
+    *,
+    snapshot_revision: int | None,
+    started_at: float,
+    at: float,
+    code: str | None = None,
+    allow_paused: bool = False,
+) -> str | None:
+    """Clear an active delivery fault when a newer real send or probe succeeds on current config."""
+    component = "delivery:" + target_id
+    state = session.get(SystemState, component)
+    if state is None or not state.fault:
+        return None
+    target = session.get(NotificationTarget, target_id)
+    if target is None or target.deleted_at is not None or (not allow_paused and not target.enabled):
+        return None
+    if snapshot_revision is not None and target.revision != snapshot_revision:
+        return None
+    # Never let a send/probe that started before the fault began clear a newer fault.
+    if started_at < state.updated_at:
+        return None
+    return observe(
+        session,
+        component,
+        False,
+        label="自动通知：" + target.name,
+        code=code,
+        at=at,
+    )
+
+
 def close_fault(session, component, *, reason_code, at):
     """Archive an active fault due to engine switch / manual reset / removal without fake recovery.
 
@@ -571,11 +604,22 @@ class AlertWorker:
             item = session.get(AlertDelivery, key)
             if item is None:
                 return
+            at = self.clock()
             item.result, item.error_code, item.finished_at = (
                 result.status,
                 result.code,
-                self.clock(),
+                at,
             )
+            if result.status == "success":
+                snapshot = item.target_snapshot if isinstance(item.target_snapshot, dict) else {}
+                recover_delivery_target(
+                    session,
+                    item.target_id,
+                    snapshot_revision=snapshot.get("revision"),
+                    started_at=item.started_at or at,
+                    at=at,
+                    code=result.code,
+                )
 
     async def run_once(self):
         claim = await database_call(self._claim)

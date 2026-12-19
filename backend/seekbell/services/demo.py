@@ -101,9 +101,9 @@ async def exercise(directory: Path) -> dict:
             assert abandoned is not None
             clock[0] = 120
             assert await worker.run_once() == abandoned.event_id
-            clock[0] = 130
+            clock[0] = 135
             assert await worker.run_once() == abandoned.event_id
-            clock[0] = 140
+            clock[0] = 145
             repeated = (await runner.run_once()).report
             assert repeated.queued == 0 and await worker.run_once() is None
             assert all(call["event_id"] == abandoned.event_id for call in notifier.calls)
