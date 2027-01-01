@@ -38,14 +38,14 @@
   },
   "dependencies": {
     "naive-ui": "2.45.3",
-    "vue": "3.5.44"
+    "vue": "3.5.48"
   },
   "devDependencies": {
-    "@playwright/test": "1.64.1",
-    "@vitejs/plugin-vue": "6.0.10",
-    "prettier": "3.8.2",
+    "@playwright/test": "1.66.1",
+    "@vitejs/plugin-vue": "6.1.2",
+    "prettier": "3.10.3",
     "typescript": "5.9.3",
-    "vite": "8.3.4",
-    "vue-tsc": "3.3.13"
+    "vite": "8.4.6",
+    "vue-tsc": "3.4.5"
   }
 }
